@@ -1,5 +1,5 @@
 -- @description LOOP RM STUDIO
--- @version 0.7.0
+-- @version 0.7.1
 -- @author Balrulu
 -- @provides
 --   . > ../
@@ -2457,6 +2457,7 @@ function M.draw(p)
   p.barFont()
   gfx.x=presetX+26;gfx.y=7;gfx.drawstr("PRESET")
   gfx.line(presetX+67,11,presetX+70,14);gfx.line(presetX+70,14,presetX+73,11)
+  if p.dirty then gfx.set(C.warn[1],C.warn[2],C.warn[3],.9);gfx.circle(presetX+23,6,1.3,1,1) end
 
   p.arrows=p.arrows or {{},{}}
   local left,right=p.arrows[1],p.arrows[2]
@@ -2976,7 +2977,8 @@ end)()
   end
   self.popupOpen=I.IsPopupOpen(ctx,'BLT_DEMO_PRESETS')
   painter.b,painter.hot,painter.language=self.layout,self.hot,self.language
-  painter.presetOpen,painter.themeEnabled,painter.dirty=self.popupOpen,self.theme.enabled,options.dirty and options.dirty() or false
+  if options.dirty then self.presetDirty=not not options.dirty() end
+  painter.presetOpen,painter.themeEnabled,painter.dirty=self.popupOpen,self.theme.enabled,self.presetDirty
   painter.c1,painter.c2,painter.c3=self.theme.icon_colors()
   gfx=self.raster:begin(painter)
   if self.raster.dirty then BLTChrome.draw(painter) end
@@ -3044,6 +3046,8 @@ function M.new(Host,ui,options)
  local I,ctx,C=Host.I,Host.ctx,ui.C
  local Layout={popup=options.layout}
  local Presets,Language,commit=options.presets,options.language,options.commit
+ local contextID="##BLT_PRESET_CONTEXT"
+ local entryIDs,nextEntryID=setmetatable({},{__mode='k'}),0
 local function presetIcon(draw,kind,x,y,color)
  local function line(a,b,c,d) I.DrawList_AddLine(draw,x+a,y+b,x+c,y+d,color,1) end
  local function box(a,b,w,h) I.DrawList_AddRect(draw,x+a,y+b,x+a+w,y+b+h,color,1) end
@@ -3059,42 +3063,101 @@ local function presetIcon(draw,kind,x,y,color)
  elseif kind=='check' then line(0,6,4,10);line(4,10,12,1)
  elseif kind=='back' then line(11,6,0,6);line(0,6,4,2);line(0,6,4,10) end
 end
+local function popupLimits()
+ local x,y=I.GetWindowPos(ctx)
+ local w,h=I.GetWindowSize(ctx)
+ local dpi=Host.dpi
+ local area=UI.workArea
+ if area and area.x==x and area.y==y and area.w==w and area.h==h and area.dpi==dpi then return area.width,area.height end
+ local vw,vh=math.huge,math.huge
+ if R.my_getViewport and I.PointConvertNative then
+  local x1,y1=I.PointConvertNative(ctx,x,y,true)
+  local x2,y2=I.PointConvertNative(ctx,x+w,y+h,true)
+  local l,t,r,b=R.my_getViewport(0,0,0,0,math.floor(math.min(x1,x2)),math.floor(math.min(y1,y2)),
+   math.ceil(math.max(x1,x2)),math.ceil(math.max(y1,y2)),true)
+  if l and t and r and b and r~=l and b~=t then
+   local left,top=I.PointConvertNative(ctx,l,t,false)
+   local right,bottom=I.PointConvertNative(ctx,r,b,false)
+   vw,vh=math.abs(right-left),math.abs(bottom-top)
+  end
+ elseif I.GetWindowViewport and I.Viewport_GetWorkSize then
+  vw,vh=I.Viewport_GetWorkSize(I.GetWindowViewport(ctx))
+ end
+ UI.workArea={x=x,y=y,w=w,h=h,dpi=dpi,width=math.max(1,vw-16),height=math.max(1,vh-16)}
+ return UI.workArea.width,UI.workArea.height
+end
+local function visibleRows(total,base,available)
+ local p=Layout.popup
+ if total==0 then return 0 end
+ local limit=math.max(1,math.floor((available-base-p.headerHeight-28)/p.rowHeight))
+ return math.min(total,p.visiblePresets,limit)
+end
 function UI:size()
- local p=Layout.popup;local count=math.min(#Presets.items,p.visiblePresets)
- return p.width,p.headerHeight+math.max(7*p.rowHeight+9,(count+1)*p.rowHeight+(#Presets.items>p.visiblePresets and 18 or 0))+10
+ local actions=options.actions or Presets.actions
+ local p=Layout.popup
+ local width,height=popupLimits()
+ local favoriteCount=actions and #actions.favorites() or 0
+ local main=(2+(Presets.save and 2 or 0)+(Presets.import and 1 or 0)+(Presets.export and (Presets.singleExport and 1 or 2) or 0))*p.rowHeight
+ if Presets.import or Presets.export then main=main+9 end
+ local mainVisible=visibleRows(favoriteCount,main,height)
+ local loadVisible=visibleRows(#Presets.items,p.rowHeight,height)
+ local mainHeight=main+mainVisible*p.rowHeight+(favoriteCount>mainVisible and 18 or 0)
+ local loadHeight=(loadVisible+1)*p.rowHeight+(#Presets.items>loadVisible and 18 or 0)
+ self.mainVisible,self.loadVisible=mainVisible,loadVisible
+ self.popupWidth=math.min(p.width,width)
+ return self.popupWidth,math.min(height,p.headerHeight+math.max(mainHeight,loadHeight)+10)
 end
 function UI:draw(owner)
+ local actions=options.actions or Presets.actions
  if I.IsWindowAppearing(ctx) then
-  commit();UI.presetPage='main';UI.presetHoverAt=nil;UI.contextPreset=nil;UI.presetOffset=0;UI.presetFocused=nil
+  if commit()==false then I.CloseCurrentPopup(ctx);return end
+  self.presetPage='main';self.presetHoverAt=nil;self.contextPreset=nil;self.contextRows=nil
+  self.offset=0;self.focused=nil;self.workArea=nil
  end
- if UI.presetPage=='load' and I.IsKeyPressed(ctx,I.Key_LeftArrow,false) then UI.presetPage='main' end
+ local function navigate(page)
+  self.presetPage=page;self.presetHoverAt=nil;self.contextPreset=nil;self.contextRows=nil;self.offset=0;self.focused=nil
+ end
+ if self.presetPage=='load' and not self.contextPreset and I.IsKeyPressed(ctx,I.Key_LeftArrow,false) then navigate('main') end
+ local load=self.presetPage=='load'
+ local busy=options.busy and options.busy()
  local current=Presets.current
- local title=UI.presetPage=='load' and Language.text('プリセット') or
-  Language.text('現在: ')..(current and (Presets.isFactory(current) and Language.text(current.name) or current.name) or Language.text('未選択'))..(Presets.dirty() and ' *' or '')
- local width=Layout.popup.width-24
+ local function label(p)
+  if Presets.label then return Presets.label(p) end
+  return Presets.isFactory(p) and Language.text(p.name) or p.name
+ end
+ local dirty=owner.presetDirty
+ if not load and dirty==nil then dirty=Presets.dirty() end
+ local title=load and Language.text('プリセット') or
+  Language.text('現在: ')..(current and label(current) or Language.text('未選択'))..(dirty and ' *' or '')
+ local width=math.max(1,(self.popupWidth or Layout.popup.width)-24)
  local draw=I.GetWindowDrawList(ctx);local wx,wy=I.GetWindowPos(ctx);local ww,wh=I.GetWindowSize(ctx)
  I.DrawList_PushClipRect(draw,wx+1,wy+1,wx+ww-1,wy+wh-1,false)
  local function text(label,x,y,size,color,alpha,available)
   owner:font(size,1,false,1)
-  local draw=Host.draw;Host.draw=I.GetWindowDrawList(ctx)
+  local oldDraw=Host.draw;Host.draw=I.GetWindowDrawList(ctx)
   owner.typography:draw(owner:fit(label,available),x-Host.originX,y-Host.originY,color[1],color[2],color[3],alpha)
-  Host.draw=draw
+  Host.draw=oldDraw
  end
  local x,y=I.GetCursorScreenPos(ctx)
  text(title,x,y-1,12,C.muted,.9,width)
  I.Dummy(ctx,width,15);I.Separator(ctx)
- local function item(label,icon,action,disabled,navigate)
-  disabled=disabled or (options.busy and options.busy())
+ local function queue(action)
+  owner.pendingPresetAction=function()if commit()~=false then action()end end
+ end
+ local function item(id,label,icon,action,disabled,opensPage,preset)
+  disabled=not not (disabled or busy)
   local x,y=I.GetCursorScreenPos(ctx);local mint=owner.chrome.mint
-  I.PushStyleColor(ctx,I.Col_HeaderHovered,Host.rgba(mint[1],mint[2],mint[3],.18))
-  I.PushStyleColor(ctx,I.Col_HeaderActive,Host.rgba(mint[1],mint[2],mint[3],.18))
-  I.BeginDisabled(ctx,disabled==true)
-  local clicked=I.Selectable(ctx,'##'..label,false,navigate and I.SelectableFlags_NoAutoClosePopups or 0,width,25)
+  local hoverColor=Host.rgba(mint[1],mint[2],mint[3],.18)
+  I.PushStyleColor(ctx,I.Col_HeaderHovered,hoverColor)
+  I.PushStyleColor(ctx,I.Col_HeaderActive,hoverColor)
+  I.BeginDisabled(ctx,disabled)
+  local clicked=I.Selectable(ctx,id,false,opensPage and I.SelectableFlags_NoAutoClosePopups or 0,width,Layout.popup.rowHeight-4)
   I.PopStyleColor(ctx,2)
   if I.IsItemVisible(ctx) then
-   local draw=I.GetWindowDrawList(ctx)
    local alpha=disabled and .3 or .94;local color=Host.rgba(C.text[1],C.text[2],C.text[3],alpha)
-   if not disabled and (I.IsItemHovered(ctx) or I.IsItemFocused(ctx)) then
+   local focused=not disabled and I.IsItemFocused(ctx)
+   if focused then self.focused=preset end
+   if not disabled and (I.IsItemHovered(ctx) or focused) then
     I.DrawList_AddRectFilled(draw,x-11,y,x-9,y+Layout.popup.rowHeight,Host.rgba(mint[1],mint[2],mint[3],.8))
    end
    presetIcon(draw,icon,x+1,y+8,color)
@@ -3105,62 +3168,93 @@ function UI:draw(owner)
    end
   end
   I.EndDisabled(ctx)
-  if clicked then
-   if navigate then UI.presetHoverAt=nil;action()else I.CloseCurrentPopup(ctx);owner.pendingPresetAction=function()commit();action()end end
+  if clicked and not disabled then
+   if opensPage then action() else I.CloseCurrentPopup(ctx);queue(action) end
   end
-  return clicked
  end
- if UI.presetPage=='load' then
-  item(Language.text('戻る'),'back',function() UI.presetPage='main' end,false,true)
-  if I.IsItemFocused(ctx) then UI.presetFocused=nil end
-  local visible=Layout.popup.visiblePresets;local offset=UI.presetOffset or 0
-  local x,y=I.GetCursorScreenPos(ctx)
-  if I.IsMouseHoveringRect(ctx,x-11,y,x+width+11,y+visible*Layout.popup.rowHeight) then
+ if load then
+  item('##back',Language.text('戻る'),'back',function()navigate('main')end,false,true)
+ else
+  item('##factory',label(Presets.factory),Presets.isFactory(current) and 'check' or 'cards',function()Presets.apply(Presets.factory)end)
+ end
+ local items=load and Presets.items or actions and actions.favorites()
+ if items and #items>0 then
+  local visible=(load and self.loadVisible or self.mainVisible) or Layout.popup.visiblePresets
+  local offset=self.offset or 0
+  local left,top=I.GetCursorScreenPos(ctx)
+  if not self.contextPreset and I.IsMouseHoveringRect(ctx,left-11,top,left+width+11,top+visible*Layout.popup.rowHeight) then
    local wheel=I.GetMouseWheel(ctx)
    if wheel~=0 then offset=offset+(wheel>0 and -1 or 1) end
   end
-  local focused=UI.presetFocused;local target
-  if focused then
-   if I.IsKeyPressed(ctx,I.Key_DownArrow,true) and focused==offset+visible and focused<#Presets.items then target=focused+1;offset=offset+1
-   elseif I.IsKeyPressed(ctx,I.Key_UpArrow,true) and focused==offset+1 and offset>0 then target=focused-1;offset=offset-1 end
+  local focused,target=self.focused,nil
+  if focused and not self.contextPreset then
+   local bottom=offset+visible
+   if bottom<#items and items[bottom]==focused and I.IsKeyPressed(ctx,I.Key_DownArrow,true) then target=bottom+1;offset=offset+1
+   elseif offset>0 and items[offset+1]==focused and I.IsKeyPressed(ctx,I.Key_UpArrow,true) then target=offset;offset=offset-1 end
   end
-  offset=math.max(0,math.min(math.max(0,#Presets.items-visible),offset));UI.presetOffset=offset
-  I.PushID(ctx,'INTERVAL_SAVED_PRESETS')
-  for index=offset+1,math.min(#Presets.items,offset+visible) do
-    local p=Presets.items[index]
-    if not p then break end
-    if target==index then I.SetKeyboardFocusHere(ctx) end
-    item(p.name,current and current.name==p.name and 'check' or 'cards',function() Presets.apply(p) end)
-    if I.IsItemFocused(ctx) then UI.presetFocused=index end
-    if I.IsItemClicked(ctx,1) then UI.contextPreset=p;I.OpenPopup(ctx,'INTERVAL_DELETE_PRESET') end
-    if UI.contextPreset==p and I.BeginPopup(ctx,'INTERVAL_DELETE_PRESET') then
-     if I.Selectable(ctx,Language.code=='EN' and 'Delete' or '削除',false,0,120,24) then
-      owner.pendingPresetAction=function()Presets.remove(p);UI.contextPreset=nil;if #Presets.items==0 then UI.presetPage='main'end end
-     end
-     I.EndPopup(ctx)
-    end
+  offset=math.max(0,math.min(math.max(0,#items-visible),offset));self.offset=offset
+  local clicked
+  I.PushID(ctx,load and 'presets' or 'favorites')
+  local last=math.min(#items,offset+visible)
+  for index=offset+1,last do
+   local p=items[index]
+   local id=entryIDs[p]
+   if not id then nextEntryID=nextEntryID+1;id=tostring(nextEntryID);entryIDs[p]=id end
+   I.PushID(ctx,id)
+   if target==index then I.SetKeyboardFocusHere(ctx) end
+   item('##entry',label(p),current and (current==p or current.name==p.name) and 'check' or 'cards',function()Presets.apply(p)end,false,false,p)
+   if not busy and I.IsItemClicked(ctx,1) then clicked=p end
+   I.PopID(ctx)
   end
   I.PopID(ctx)
-  if #Presets.items>visible then
-   local x,y=I.GetCursorScreenPos(ctx)
-   text(Language.message(string.format('%d–%d / %d   スクロールで選択',offset+1,math.min(#Presets.items,offset+visible),#Presets.items)),x,y,10,C.muted,.8,width)
+  if clicked then
+   self.contextPreset=clicked
+   self.contextRows=actions and actions.context(clicked) or {{label=Language.code=='EN' and 'Delete' or '削除',id=3}}
+   I.OpenPopup(ctx,contextID)
+  end
+  if #items>visible then
+   local px,py=I.GetCursorScreenPos(ctx)
+   text(Language.message(string.format('%d–%d / %d   スクロールで選択',offset+1,last,#items)),px,py,10,C.muted,.8,width)
    I.Dummy(ctx,width,14)
   end
-  I.DrawList_PopClipRect(draw)
-  return
  end
- item(Language.text(Presets.factory.name),Presets.isFactory(current) and 'check' or 'cards',function() Presets.apply(Presets.factory) end)
- item(Language.text('プリセット'),'folder',function() UI.presetPage='load' end,#Presets.items==0,true)
- if #Presets.items>0 and I.IsItemHovered(ctx) and not I.IsMouseDown(ctx,0) then
-  local now=R.time_precise();UI.presetHoverAt=UI.presetHoverAt or now
-  if now-UI.presetHoverAt>=Layout.popup.hoverDelay then UI.presetPage='load';UI.presetHoverAt=nil end
- else UI.presetHoverAt=nil end
- item(Language.text('上書き保存'),'save',function() Presets.save(false) end,Presets.isFactory(current))
- item(Language.text('名前を付けて保存…'),'plus',function() Presets.save(true) end)
- I.Separator(ctx)
- item(Language.text('インポート…'),'import',Presets.import)
- item(Language.text('現在値をエクスポート'),'export',function() Presets.export(false) end,Presets.isFactory(current))
- item(Language.text('プリセット一覧をエクスポート'),'export',function() Presets.export(true) end,#Presets.items==0)
+ local context=self.contextPreset
+ if context then
+  if I.BeginPopup(ctx,contextID) then
+   for _,row in ipairs(self.contextRows) do
+    if I.Selectable(ctx,row.label,false,I.SelectableFlags_NoAutoClosePopups,0,24) then
+     I.CloseCurrentPopup(ctx)
+     local id=row.id
+     queue(function()
+      if actions then actions.select(context,id) else Presets.remove(context) end
+      if #Presets.items==0 then navigate('main') end
+     end)
+     self.contextPreset,self.contextRows=nil,nil;break
+    end
+   end
+   I.EndPopup(ctx)
+  elseif not I.IsPopupOpen(ctx,contextID) then self.contextPreset,self.contextRows=nil,nil end
+ end
+ if not load then
+  item('##presets',Language.text('プリセット'),'folder',function()navigate('load')end,#Presets.items==0,true)
+  if self.presetPage=='main' and not self.contextPreset and not busy and #Presets.items>0 and I.IsItemHovered(ctx) and not I.IsMouseDown(ctx,0) then
+   local now=R.time_precise();self.presetHoverAt=self.presetHoverAt or now
+   if now-self.presetHoverAt>=Layout.popup.hoverDelay then navigate('load') end
+  else self.presetHoverAt=nil end
+  if Presets.save then
+   local readOnly=Presets.isFactory(current) or (Presets.canOverwrite and not Presets.canOverwrite(current))
+   item('##save',Language.text('上書き保存'),'save',function()Presets.save(false)end,readOnly)
+   item('##save_as',Language.text('名前を付けて保存…'),'plus',function()Presets.save(true)end)
+  end
+  if Presets.import or Presets.export then I.Separator(ctx) end
+  if Presets.import then item('##import',Language.text('インポート…'),'import',Presets.import) end
+  if Presets.export then
+   item('##export',Language.text('現在値をエクスポート'),'export',function()Presets.export(false)end,not Presets.canExportFactory and Presets.isFactory(current))
+   if not Presets.singleExport then
+    item('##export_all',Language.text('プリセット一覧をエクスポート'),'export',function()Presets.export(true)end,#Presets.items==0)
+   end
+  end
+ end
  I.DrawList_PopClipRect(draw)
 end
  return UI
@@ -4166,6 +4260,144 @@ end)()
 -- END BLT PORTABLE PATHS
 
 local R=reaper
+local PresetActions=(function()
+local M={}
+local en={
+ ['お気に入りに登録']='Add to Favorites',
+ ['お気に入りから削除']='Remove from Favorites',
+ ['名前を変更']='Rename',
+ ['削除']='Delete',
+ ['名前を付けて保存']='Save As',
+ ['プリセット名:']='Preset name:',
+ ['有効なプリセット名を入力してください。']='Enter a valid preset name.',
+ ['同じ名前のプリセットが既にあります。']='A preset with that name already exists.',
+ ['ファクトリーデフォルトは変更できません。']='Factory Default is read-only.',
+ ['プリセット名を変更しました: ']='Renamed preset: ',
+}
+
+function M.name(value)
+ if type(value)~='string' then return end
+ local name=value:match('^%s*(.-)%s*$')
+ if name~='' and #name<=120 and utf8.len(name) and not name:find('[%z\1-\31\127|<>!#]') then return name end
+end
+
+function M.new(presets,options)
+ local A={}
+ local function text(label) return options.english() and en[label] or label end
+ local valid=options.validName or M.name
+ local isFavorite=options.favorite or function(p)return p.favorite end
+ local favorites,revision,items
+ function A.favorites()
+  if revision~=presets.revision or items~=presets.items then
+   favorites={}
+   for _,p in ipairs(presets.items) do if isFavorite(p) then favorites[#favorites+1]=p end end
+   revision,items=presets.revision,presets.items
+  end
+  return favorites
+ end
+ function A.prompt(title,initial)
+  local caption=text('プリセット名:')..',extrawidth=360,separator=|'
+  local ok,value=options.api.GetUserInputs(text(title),1,caption,initial or '')
+  if not ok or ok==0 then return end
+  local name=valid(value)
+  if not name then options.notice(text('有効なプリセット名を入力してください。'),false) end
+  return name
+ end
+ local function rename(p)
+  local name=A.prompt('名前を変更',p.name)
+  if not name or name==p.name then return end
+  if presets.isFactory({name=name}) then options.notice(text('ファクトリーデフォルトは変更できません。'),false);return end
+  for _,other in ipairs(presets.items) do
+   if other.name==name then options.notice(text('同じ名前のプリセットが既にあります。'),false);return end
+  end
+  local old=p.name
+  if options.write(p,{name=name,values=p.values,favorite=isFavorite(p)})==false then return end
+  p.name=name
+  local current=presets.current
+  if current and current~=p and current.name==old then current.name=name end
+  if options.sort~=false then table.sort(presets.items,function(a,b)return a.name<b.name end) end
+  options.changed()
+  options.notice(text('プリセット名を変更しました: ')..name,true)
+ end
+ function A.context(p)
+  local rows={
+   {label=text(isFavorite(p) and 'お気に入りから削除' or 'お気に入りに登録'),id=1},
+   {label=text('名前を変更'),id=2},
+  }
+  if presets.remove and (not presets.canRemove or presets.canRemove(p)) then rows[3]={label=text('削除'),id=3} end
+  return rows
+ end
+ function A.select(p,id)
+  if options.busy() or presets.isFactory(p) then return end
+  local present=false
+  for _,item in ipairs(presets.items) do if item==p then present=true;break end end
+  if not present then return end
+  if id==1 then
+   local favorite=not isFavorite(p) or nil
+   if options.write(p,{name=p.name,values=p.values,favorite=favorite})==false then return end
+   p.favorite=favorite;options.changed()
+  elseif id==2 then rename(p)
+  elseif id==3 and presets.remove and (not presets.canRemove or presets.canRemove(p)) then
+   if options.remove then options.remove(p) else presets.remove(p) end
+  end
+ end
+ return A
+end
+
+function M.sidecar(presets,options)
+ local api,section=options.api,options.section
+ local favorites
+ local function flags()
+  if not favorites then
+   favorites={}
+   for field in api.GetExtState(section,'preset_favorites'):gmatch('[^|]+') do
+    favorites[field:gsub('%%7C','|'):gsub('%%25','%%')]=true
+   end
+  end
+  return favorites
+ end
+ local function save()
+  local names={}
+  for name in pairs(favorites) do names[#names+1]=name:gsub('%%','%%25'):gsub('|','%%7C') end
+  table.sort(names)
+  api.SetExtState(section,'preset_favorites',table.concat(names,'|'),true)
+ end
+ options.favorite=function(p)return flags()[p.name] end
+ options.write=function(p,record)
+  local set=flags()
+  if record.name~=p.name then
+   if options.rename(p,record.name)==false then return false end
+   if not set[p.name] then return end
+   set[record.name],set[p.name]=true,nil
+  else
+   set[p.name]=record.favorite
+  end
+  save()
+ end
+ options.remove=function(p)
+  local count=#presets.items
+  presets.remove(p)
+  if #presets.items<count and flags()[p.name] then
+   favorites[p.name]=nil;save()
+  end
+ end
+ return M.new(presets,options)
+end
+
+function M.renameSlot(presets,p,name,write)
+ if not p.presetSlot or presets.sparse then
+  local old=p.name
+  p.name=name
+  local ok,why=pcall(presets.flush)
+  p.name=old
+  if not ok then error(why,0) end
+  return
+ end
+ write(p.presetSlot,setmetatable({name=name},{__index=p}))
+end
+
+return M
+end)()
 local Presets={items={},revision=0}
 do
  local B=BLT
@@ -4289,10 +4521,14 @@ function Presets.dirty()
  if not Presets.current then return false end
  return not B.same(host.capture(),Presets.current.values)
 end
+function Presets.writeSlot(i,p)
+ B.store(host.section,'preset_'..i,Presets.encode(p):gsub('%%','%%25'):gsub('\n','%%0A'):gsub('\r','%%0D'),true)
+end
 function Presets.flush()
  Presets.revision=Presets.revision+1
  B.store(host.section,'preset_count',#Presets.items,true)
- for i,p in ipairs(Presets.items) do B.store(host.section,'preset_'..i,Presets.encode(p):gsub('%%','%%25'):gsub('\n','%%0A'):gsub('\r','%%0D'),true) end
+ for i,p in ipairs(Presets.items) do Presets.writeSlot(i,p);p.presetSlot=i end
+ Presets.sparse=nil
 end
 do
 local PresetDelete={
@@ -4332,7 +4568,11 @@ function Presets.put(p)
  if Presets.isFactory(p) then notice('ファクトリーデフォルトは変更できません。',false);return false end
  for i,v in ipairs(Presets.items) do if v.name==p.name then
   if Language.mb('「'..p.name..'」を上書きしますか？','PRESET',4)~=6 then return false end
-  Presets.items[i]=p;Presets.flush();return true
+  p.presetSlot=v.presetSlot;Presets.items[i]=p
+  if p.presetSlot and not Presets.sparse then
+   Presets.writeSlot(p.presetSlot,p);Presets.revision=(Presets.revision or 0)+1
+  else Presets.flush() end
+  return true
  end end
  if #Presets.items>=200 then notice('プリセットは200個まで保存できます。',false);return false end
  Presets.items[#Presets.items+1]=p;table.sort(Presets.items,function(a,b)return a.name<b.name end);Presets.flush();return true
@@ -4342,8 +4582,7 @@ function Presets.save(asNew)
  if not asNew and Presets.isFactory(Presets.current) then return end
  local name=Presets.current and not Presets.isFactory(Presets.current) and Presets.current.name or ''
  if asNew or name=='' then
-  local ok,s=Language.input('名前を付けて保存',1,'プリセット名:',name);if not ok then return end
-  name=Presets.name(s);if not name then notice('有効なプリセット名を入力してください。',false);return end
+  name=Presets.actions.prompt('名前を付けて保存',name);if not name then return end
  end
  local p=Presets.capture(name);if not p then notice('設定値を確認してください。',false);return end
  if Presets.put(p) then Presets.current=p;notice('プリセットを保存しました: '..name,true) end
@@ -4383,7 +4622,7 @@ end
 function Presets.import()
  local ok,path=Language.open('','プリセットをインポート（個別／一覧）','bltpreset');if not ok then return end
  local f=io.open(path,'rb');if not f then notice('ファイルを開けません。',false);return end
- local data=f:read(BLTPresetLimits.bytes+1);f:close();if #data>BLTPresetLimits.bytes then BLTPresetLimits.show(Language.code=='EN');return end;local items=Presets.decodeTransfer(data)
+ local data=f:read(BLTPresetLimits.bytes+1);f:close();if not data then return end;if #data>BLTPresetLimits.bytes then BLTPresetLimits.show(Language.code=='EN');return end;local items=Presets.decodeTransfer(data)
  if not items then notice('このアプリ用の有効なプリセットではありません。',false);return end
  local merged,index={},{};for i,p in ipairs(Presets.items) do merged[i]=p;index[p.name]=i end
  local conflicts=0
@@ -4414,11 +4653,15 @@ end
 function B.attachPresets(h)
  host=h;R=h.R
  Presets.factory={name='ファクトリーデフォルト',factory=true,values=B.copy(h.defaults)}
- local n=math.min(200,math.max(0,tonumber(R.GetExtState(h.section,'preset_count')) or 0));local names={}
+ local n=math.min(200,math.max(0,math.floor(tonumber(R.GetExtState(h.section,'preset_count')) or 0)));local names={}
  for i=1,n do
   local raw=R.GetExtState(h.section,'preset_'..i):gsub('%%0A','\n'):gsub('%%0D','\r'):gsub('%%25','%%')
-  local p=Presets.decode(raw);if p and not Presets.isFactory(p) and not names[p.name] then Presets.items[#Presets.items+1]=p;names[p.name]=true end
+  local p=Presets.decode(raw);if p and not Presets.isFactory(p) and not names[p.name] then p.presetSlot=i;Presets.items[#Presets.items+1]=p;names[p.name]=true end
  end;table.sort(Presets.items,function(a,b)return a.name<b.name end)
+ Presets.sparse=#Presets.items~=n
+ Presets.actions=PresetActions.sidecar(Presets,{api=R,section=h.section,notice=notice,
+  english=function()return Language.code=='EN'end,busy=h.busy,changed=function()Presets.revision=Presets.revision+1 end,validName=Presets.name,
+  rename=function(p,name)PresetActions.renameSlot(Presets,p,name,Presets.writeSlot)end})
 end
 function B.logError(err)
  local message=B.publicError(err)
@@ -8868,7 +9111,7 @@ end,'ファイル名のみREAPER本体の設定を使用。ワイルドカード
  U.scale,U.ox,U.oy=scale,ox,oy+22*scale
  local footer=(A.warning or A.render_batch or completed) and A.status or (message~='' and message or A.status)
  if Media.waiting then footer=Media.message(SECTION) elseif BLT.notice then footer=BLT.notice end
- shell:footer(footer,A.warning or (not A.render_batch and A.problem),W,H,'0.7.0')
+ shell:footer(footer,A.warning or (not A.render_batch and A.problem),W,H,'0.7.1')
  U.scale,U.ox,U.oy=density*scale,ox,oy
  U.editor:frame()
  UI.draw_name_dialog();UI.draw_popup();UI.draw_period_notice(now)

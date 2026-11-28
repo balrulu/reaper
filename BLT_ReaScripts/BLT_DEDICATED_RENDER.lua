@@ -1,5 +1,5 @@
 -- @description DEDICATED RENDER
--- @version 0.15.1
+-- @version 0.15.4
 -- @author Balrulu
 -- @provides
 --   . > ../
@@ -2991,7 +2991,7 @@ function Embed.write_chapters(path,plan,kind)
 end
 end
 
-local Model={VERSION='0.15.0',SOURCE_MASK=1|2|8|32|64|128|4096}
+local Model={VERSION='0.15.4',SOURCE_MASK=1|2|8|32|64|128|4096}
 Model.numbers={'RENDER_SETTINGS','RENDER_BOUNDSFLAG','RENDER_CHANNELS','RENDER_SRATE','RENDER_STARTPOS','RENDER_ENDPOS','RENDER_TAILFLAG','RENDER_TAILMS','RENDER_ADDTOPROJ','RENDER_DITHER','RENDER_NORMALIZE','RENDER_NORMALIZE_TARGET','RENDER_BRICKWALL','RENDER_FADEIN','RENDER_FADEOUT','RENDER_FADEINSHAPE','RENDER_FADEOUTSHAPE','RENDER_FADELPF','RENDER_PADSTART','RENDER_PADEND','RENDER_TRIMSTART','RENDER_TRIMEND','RENDER_DELAY'}
 Model.strings={'RENDER_FILE','RENDER_PATTERN','RENDER_EXTRAFILEDIR','RENDER_FORMAT2','RENDER_FORMAT'}
 Model.configs={'projrenderlimit','projrenderspeedcap','projrenderresample','projrenderrateinternal','renderclosewhendone','renderpeaks','projrenderqdelay','renderbsnew'}
@@ -4260,6 +4260,12 @@ local LanguageCatalog={en={
  ["プリセットは200個まで保存できます。"]="Up to 200 presets can be saved.",
  ["名前を付けて保存"]="Save As",
  ["プリセット名:"]="Preset name:",
+ ["お気に入りに登録"]="Add to Favorites",
+ ["お気に入りから削除"]="Remove from Favorites",
+ ["名前を変更"]="Rename",
+ ["削除"]="Delete",
+ ["同じ名前のプリセットが既にあります。"]="A preset with that name already exists.",
+ ["プリセット名を変更しました: "]="Renamed preset: ",
  ["有効なプリセット名を入力してください。"]="Enter a valid preset name.",
  ["設定値を確認してください。"]="Check settings.",
  ["プリセットを保存しました: "]="Saved: ",
@@ -4267,6 +4273,7 @@ local LanguageCatalog={en={
  ["プリセットを読み込みました: "]="Loaded: ",
  ["プリセットをインポート（個別／一覧）"]="Import preset(s)",
  ["ファイルを開けません。"]="Cannot open file.",
+ ["プリセットファイルを読み込めません。"]="Cannot read the preset file.",
  ["このアプリ用の有効なプリセットではありません。"]="Not a valid preset for this app.",
  ["プリセットが200個を超えます。"]="Preset count exceeds 200.",
  ["同名のプリセットを上書きして取り込みますか？"]="Overwrite presets with matching names?",
@@ -5410,7 +5417,7 @@ local host,C,Chrome,Chameleon,scale,ox,oy
 local R=reaper
 local UI={}
 local Layout={popup={width=292,headerHeight=36,rowHeight=29,visiblePresets=8,hoverDelay=1}}
-local Presets={items={},revision=0}
+local Presets={items={},slots={},revision=0}
 local function wake_visuals() if host then host.wake() end end
 B.copy=Model.clone
 function B.invalidate()B.stateRevision=(B.stateRevision or 0)+1 end
@@ -5425,7 +5432,7 @@ function B.pack(v)
  local p={'t'..#keys..':'};for _,k in ipairs(keys) do p[#p+1]=B.pack(k);p[#p+1]=B.pack(v[k]) end
  return table.concat(p)
 end
-function B.unpack(data)
+function B.unpack(data,quiet)
  if type(data)~='string' or #data>BLTPresetLimits.bytes then return nil end
  local at,nodes=1,0;local capacity=false
  local function read(depth)
@@ -5444,7 +5451,7 @@ function B.unpack(data)
   if tag=='n' then v=tonumber(v);assert(v and v==v and math.abs(v)<math.huge) end
   return v
  end
- local ok,v=pcall(read,0);if capacity then BLTPresetLimits.show(Language.code=='EN') end;if ok and at==#data+1 then return v end
+ local ok,v=pcall(read,0);if capacity and not quiet then BLTPresetLimits.show(Language.code=='EN') end;if ok and at==#data+1 then return v end
 end
 
 function B.publicError(value,fallback)
@@ -5513,17 +5520,21 @@ function B.store(section,key,value,persist)
 end
 local function notice(text,ok) B.notice=ok and text or B.publicError(text);B.noticeUntil=R.time_precise()+7;B.noticeBad=not ok;wake_visuals() end
 function Presets.name(s)
- s=tostring(s or ''):match('^%s*(.-)%s*$')
+ if type(s)~='string' then return end
+ s=s:match('^%s*(.-)%s*$')
  if s=='' or #s>120 or not utf8.len(s) or s:find('[%z\1-\31\127|<>!#]') then return nil end;return s
 end
 function Presets.isFactory(p) return p and (p.factory or p.name=='ファクトリーデフォルト') end
-function Presets.encode(p) return host.section..'_PRESET_V1\n'..B.pack({name=p.name,values=p.values}) end
-function Presets.decode(data)
+function Presets.encode(p,localRecord)
+ return host.section..'_PRESET_V1\n'..B.pack({name=p.name,values=p.values,favorite=localRecord and p.favorite or nil})
+end
+function Presets.decode(data,quiet)
  local prefix=host.section..'_PRESET_V1\n'
  if data:sub(1,#prefix)~=prefix then return nil end
- local p=B.unpack(data:sub(#prefix+1))
- if type(p)~='table' or not Presets.name(p.name) or not host.valid(p.values) then return nil end
- return p
+ local p=B.unpack(data:sub(#prefix+1),quiet)
+ local name=type(p)=='table' and Presets.name(p.name)
+ if not name or not host.valid(p.values) then return end
+ return {name=name,values=p.values,favorite=p.favorite==true or nil}
 end
 function Presets.capture(name)
  if not host.commit() then return nil end
@@ -5532,6 +5543,7 @@ function Presets.capture(name)
  return {name=name,values=B.copy(values)}
 end
 function Presets.setCurrent(p,values)
+ if p and p.removed then p=nil end
  Presets.current=p;Presets.baselinePreset=p
  Presets.baseline=p and B.copy(values or host.capture()) or nil
  Presets.dirtyCurrent,Presets.dirtyState,Presets.dirtyRevision,Presets.dirtyCache=nil,nil,nil,nil
@@ -5546,75 +5558,147 @@ function Presets.dirty()
  end
  return Presets.dirtyCache
 end
-function Presets.flush()
- Presets.revision=Presets.revision+1
+function Presets.store(i,p)
+ local raw=Presets.encode(p,true)
+ B.store(host.section,'preset_'..i,raw:gsub('%%','%%25'):gsub('\n','%%0A'):gsub('\r','%%0D'),true)
+ p.storedIndex=i;Presets.slots[i]=p
+end
+function Presets.clearSlot(i)
+ local key='preset_'..i
+ R.DeleteExtState(host.section,key,true)
+ if B.saved and B.saved[host.section] then B.saved[host.section][key]='' end
+ Presets.slots[i]=nil
+end
+function Presets.repairSlots()
+ local count=Presets.sparseCount
+ if not count then return end
+ for i,p in ipairs(Presets.items) do if p.storedIndex~=i then Presets.store(i,p) end end
+ for i=#Presets.items+1,count do Presets.clearSlot(i) end
+ Presets.sparseCount=nil
+end
+function Presets.saveCount()
  B.store(host.section,'preset_count',#Presets.items,true)
- for i,p in ipairs(Presets.items) do B.store(host.section,'preset_'..i,Presets.encode(p):gsub('%%','%%25'):gsub('\n','%%0A'):gsub('\r','%%0D'),true) end
 end
-do
-local PresetDelete={
- busy=function() return host.busy() end,english=function() return Language.code=='EN' end,
- confirm=function(prompt) return Language.mb(prompt,'PRESET',4) end,
- visible=function() return Layout.popup.visiblePresets end,
- notify=function(message) notice(message,true) end,changed=wake_visuals,
- persist=function(oldCount)
-  Presets.flush();local key='preset_'..oldCount
-  R.DeleteExtState(host.section,key,true)
-  if B.saved and B.saved[host.section] then B.saved[host.section][key]=nil end
- end,
-}
-
-function Presets.remove(p)
- if PresetDelete.busy() or not p or Presets.isFactory(p) then return false end
- local index
- for i,item in ipairs(Presets.items) do if item.name==p.name then index=i;break end end
- if not index then return false end
- local english=PresetDelete.english()
- local prompt=english and ('Delete preset "'..p.name..'"?') or ('プリセット「'..p.name..'」を削除しますか？')
- if PresetDelete.confirm(prompt)~=6 then return false end
- local oldCount=#Presets.items
- table.remove(Presets.items,index)
- if Presets.current and Presets.current.name==p.name then Presets.setCurrent(nil) end
- PresetDelete.persist(oldCount,p)
- Presets.offset=math.min(Presets.offset or 0,math.max(0,#Presets.items-PresetDelete.visible()))
+function Presets.append(p)
+ local i=#Presets.items+1
+ Presets.store(i,p);Presets.items[i]=p
+end
+function Presets.sort()
+ table.sort(Presets.items,function(a,b)return a.name<b.name end)
+end
+function Presets.find(name)
+ for i,p in ipairs(Presets.items) do if p.name==name then return i,p end end
+end
+function Presets.favoriteItems()
+ if Presets.favoriteRevision~=Presets.revision then
+  local items={}
+  for _,p in ipairs(Presets.items) do if p.favorite then items[#items+1]=p end end
+  Presets.favorites=items;Presets.favoriteRevision=Presets.revision
+ end
+ return Presets.favorites
+end
+function Presets.list()
+ return Presets.page=='load' and Presets.items or Presets.favoriteItems()
+end
+function Presets.room()
+ local p=Layout.popup
+ local fixed=Presets.page=='load' and p.rowHeight or 7*p.rowHeight+9
+ return math.floor((gfx.h-Chrome.titleH-p.headerHeight-fixed-31)/p.rowHeight)
+end
+function Presets.visible()
+ local room=Presets.room()
+ return room<1 and #Presets.list() or math.min(Layout.popup.visiblePresets,room)
+end
+function Presets.listChanged()
+ Presets.revision=Presets.revision+1
+ if not Presets.open then return end
+ Presets.offset=math.min(Presets.offset or 0,math.max(0,#Presets.list()-Presets.visible()))
  Presets.selected=nil;Presets.pressed=nil;Presets.hoverSince=nil
- if #Presets.items==0 then Presets.page='main' end
- PresetDelete.notify((english and 'Deleted preset: ' or 'プリセットを削除しました: ')..p.name)
- PresetDelete.changed();return true
+ wake_visuals()
 end
-
+function Presets.remove(p)
+ if host.busy() or not p then return false end
+ local index,item=Presets.find(p.name)
+ if item~=p then return false end
+ local english=Language.code=='EN'
+ local prompt=english and ('Delete preset "'..p.name..'"?') or ('プリセット「'..p.name..'」を削除しますか？')
+ if Language.mb(prompt,'PRESET',4)~=6 then return false end
+ Presets.repairSlots()
+ local last=#Presets.items
+ if p.storedIndex~=last then Presets.store(p.storedIndex,Presets.slots[last]) end
+ Presets.clearSlot(last)
+ table.remove(Presets.items,index);p.removed=true
+ Presets.saveCount()
+ if Presets.current==p then Presets.setCurrent(nil) end
+ if #Presets.items==0 then Presets.page='main' end
+ Presets.listChanged()
+ notice((english and 'Deleted preset: ' or 'プリセットを削除しました: ')..p.name,true)
+ return true
+end
+function Presets.promptName(title,initial)
+ local caption=Language.text('プリセット名:')..',extrawidth=360,separator=|'
+ local ok,value=R.GetUserInputs(Language.text(title),1,caption,initial)
+ if not ok then return end
+ local name=Presets.name(value)
+ if not name then notice('有効なプリセット名を入力してください。',false) end
+ return name
+end
+function Presets.rename(p)
+ local name=Presets.promptName('名前を変更',p.name)
+ if not name or name==p.name then return end
+ if Presets.isFactory({name=name}) then notice('ファクトリーデフォルトは変更できません。',false);return end
+ if Presets.find(name) then notice('同じ名前のプリセットが既にあります。',false);return end
+ p.name=name;Presets.store(p.storedIndex,p)
+ Presets.sort();Presets.listChanged()
+ notice(Language.text('プリセット名を変更しました: ')..name,true)
+end
+function Presets.toggleFavorite(p)
+ p.favorite=not p.favorite or nil
+ Presets.store(p.storedIndex,p)
+ Presets.listChanged()
+end
 function Presets.context(p,x,y)
- if not p or Presets.isFactory(p) or PresetDelete.busy() then return end
+ if host.busy() then return end
+ local favorite=p.favorite and 'お気に入りから削除' or 'お気に入りに登録'
  gfx.x=x;gfx.y=y
- gfx.openMenu(PresetDelete.english() and 'Delete' or '削除',function(choice)
-  if choice==1 then Presets.remove(p)end
+ gfx.openContextMenu({
+  {label=Language.text(favorite),id=1},
+  {label=Language.text('名前を変更'),id=2},
+  {label=Language.text('削除'),id=3},
+ },function(choice)
+  if Presets.slots[p.storedIndex]~=p or host.busy() then return end
+  if choice==1 then Presets.toggleFavorite(p)
+  elseif choice==2 then Presets.rename(p)
+  elseif choice==3 then Presets.remove(p) end
  end)
  Presets.pressed=nil;Presets.hoverSince=nil
  Presets.down=((gfx.mouse_cap or 0)&1)~=0
  Presets.rightDown=((gfx.mouse_cap or 0)&2)~=0
- PresetDelete.changed()
-end
-
+ wake_visuals()
 end
 function Presets.put(p)
- if Presets.isFactory(p) then notice('ファクトリーデフォルトは変更できません。',false);return false end
- for i,v in ipairs(Presets.items) do if v.name==p.name then
-  if Language.mb('「'..p.name..'」を上書きしますか？','PRESET',4)~=6 then return false end
-  Presets.items[i]=p;Presets.flush();return true
- end end
- if #Presets.items>=200 then notice('プリセットは200個まで保存できます。',false);return false end
- Presets.items[#Presets.items+1]=p;table.sort(Presets.items,function(a,b)return a.name<b.name end);Presets.flush();return true
+ if Presets.isFactory(p) then notice('ファクトリーデフォルトは変更できません。',false);return end
+ local _,existing=Presets.find(p.name)
+ if existing then
+  if Language.mb('「'..p.name..'」を上書きしますか？','PRESET',4)~=6 then return end
+  existing.values=p.values;Presets.store(existing.storedIndex,existing)
+  return existing
+ end
+ if #Presets.items>=200 then notice('プリセットは200個まで保存できます。',false);return end
+ Presets.repairSlots();Presets.append(p);Presets.saveCount()
+ Presets.sort();Presets.listChanged()
+ return p
 end
 function Presets.save(asNew)
  if host.busy() then return end
  if not asNew and Presets.isFactory(Presets.current) then return end
  local name=Presets.current and not Presets.isFactory(Presets.current) and Presets.current.name or ''
  if asNew or name=='' then
-  local ok,value=Language.input('名前を付けて保存',1,'プリセット名:',name);if not ok then return end
-  name=Presets.name(value);if not name then notice('有効なプリセット名を入力してください。',false);return end
+  name=Presets.promptName('名前を付けて保存',name);if not name then return end
  end
  local p=Presets.capture(name);if not p then notice('設定値を確認してください。',false);return end
- if Presets.put(p) then Presets.setCurrent(p,p.values);notice('プリセットを保存しました: '..name,true) end
+ local saved=Presets.put(p)
+ if saved then Presets.setCurrent(saved,saved.values);notice('プリセットを保存しました: '..name,true) end
 end
 function Presets.apply(p)
  if host.busy() or not host.commit() then return end
@@ -5651,14 +5735,25 @@ end
 function Presets.import()
  local ok,path=Language.open('','プリセットをインポート（個別／一覧）','bltpreset');if not ok then return end
  local f=io.open(path,'rb');if not f then notice('ファイルを開けません。',false);return end
- local data=f:read(BLTPresetLimits.bytes+1);f:close();if #data>BLTPresetLimits.bytes then BLTPresetLimits.show(Language.code=='EN');return end;local items=Presets.decodeTransfer(data)
+ local data=f:read(BLTPresetLimits.bytes+1);f:close()
+ if not data then notice('プリセットファイルを読み込めません。',false);return end
+ if #data>BLTPresetLimits.bytes then BLTPresetLimits.show(Language.code=='EN');return end
+ local items=Presets.decodeTransfer(data)
  if not items then notice('このアプリ用の有効なプリセットではありません。',false);return end
- local merged,index={},{};for i,p in ipairs(Presets.items) do merged[i]=p;index[p.name]=i end
+ local existing={};for _,p in ipairs(Presets.items) do existing[p.name]=p end
  local conflicts=0
- for _,p in ipairs(items) do if index[p.name] then conflicts=conflicts+1;merged[index[p.name]]=p else merged[#merged+1]=p;index[p.name]=#merged end end
- if #merged>200 then notice('プリセットが200個を超えます。',false);return end
+ for _,p in ipairs(items) do if existing[p.name] then conflicts=conflicts+1 end end
+ if #Presets.items+#items-conflicts>200 then notice('プリセットが200個を超えます。',false);return end
  if conflicts>0 and Language.mb('同名のプリセットを上書きして取り込みますか？','PRESET',4)~=6 then return end
- table.sort(merged,function(a,b)return a.name<b.name end);Presets.items=merged;Presets.flush();notice(#items..'個インポートしました。',true)
+ local added=conflicts<#items
+ if added then Presets.repairSlots() end
+ for _,p in ipairs(items) do
+  local previous=existing[p.name]
+  if previous then previous.values=p.values;Presets.store(previous.storedIndex,previous)
+  else p.favorite=nil;Presets.append(p) end
+ end
+ if added then Presets.saveCount();Presets.sort();Presets.listChanged() end
+ notice(#items..'個インポートしました。',true)
 end
 function Presets.export(all)
  local data,file
@@ -5691,7 +5786,7 @@ B.clearTooltip=clear_chrome_tooltip
 function Presets.menu(x,y)
  if not host.commit()then return end
   if host.prepareMenu and not host.prepareMenu() then wake_visuals();return end
-  Presets.open=true;Presets.page="main";Presets.offset=0;Presets.selected=1
+  Presets.scroll=0;Presets.open=true;Presets.page="main";Presets.offset=0;Presets.selected=1
   Presets.down=false;Presets.rightDown=((gfx.mouse_cap or 0)&2)~=0;Presets.pressed=nil;Presets.mx=nil;Presets.my=nil;Presets.hoverSince=nil
   host.cancelEdit();wake_visuals()
 end
@@ -5699,84 +5794,129 @@ function Presets.dismiss()
   Presets.swallow=((gfx.mouse_cap or 0)&3)~=0
   Presets.open=false;Presets.hoverSince=nil;Presets.pressed=nil;host.cancelEdit();wake_visuals()
 end
-function Presets.buildRows()
-  if Presets.page=="load" then
-    local rows={{text="戻る",icon="back",action=function() Presets.page="main";Presets.selected=1 end}}
-    local count=math.min(Layout.popup.visiblePresets,#Presets.items-Presets.offset)
-    for i=1,count do
-      local p=Presets.items[i+Presets.offset]
-      rows[#rows+1]={text=p.name,literal=true,preset=p,icon=Presets.current and Presets.current.name==p.name and "check" or "cards",action=function() Presets.dismiss();Presets.apply(p) end}
-    end
-    return rows
+function Presets.buildRows(visible)
+  local function entry(p,editable)
+    return {text=p.name,literal=editable,preset=editable and p or nil,
+      icon=Presets.current and Presets.current.name==p.name and 'check' or 'cards',
+      action=function()Presets.dismiss();Presets.apply(p)end}
   end
-  return {
-    {text=Presets.factory.name,icon=Presets.isFactory(Presets.current) and "check" or "cards",action=function() Presets.dismiss();Presets.apply(Presets.factory) end},
-    {text="プリセット",disabled=#Presets.items==0,icon="folder",arrow=true,action=function() Presets.page="load";Presets.offset=0;Presets.selected=nil;Presets.hoverSince=nil;Presets.pressed=nil end},
-    {text="上書き保存",icon="save",disabled=Presets.isFactory(Presets.current),action=function() Presets.dismiss();Presets.save(false) end},
-    {text="名前を付けて保存…",icon="plus",action=function() Presets.dismiss();Presets.save(true) end},
-    {text="インポート…",icon="import",gap=true,action=function() Presets.dismiss();Presets.import() end},
-    {text="現在値をエクスポート",icon="export",disabled=Presets.isFactory(Presets.current),action=function() Presets.dismiss();Presets.export(false) end},
-    {text="プリセット一覧をエクスポート",icon="export",disabled=#Presets.items==0,action=function() Presets.dismiss();Presets.export(true) end},
-  }
+  local load=Presets.page=='load'
+  local rows={load and {text='戻る',icon='back',action=function()Presets.page='main';Presets.offset=0;Presets.scroll=0;Presets.selected=1 end}
+   or entry(Presets.factory,false)}
+  local items=Presets.list()
+  for i=Presets.offset+1,math.min(Presets.offset+visible,#items) do rows[#rows+1]=entry(items[i],true) end
+  if not load then
+    rows[#rows+1]={text="プリセット",disabled=#Presets.items==0,icon="folder",arrow=true,
+      action=function()Presets.page="load";Presets.offset=0;Presets.scroll=0;Presets.selected=nil;Presets.hoverSince=nil;Presets.pressed=nil end}
+    rows[#rows+1]={text="上書き保存",icon="save",disabled=Presets.isFactory(Presets.current),action=function()Presets.dismiss();Presets.save(false)end}
+    rows[#rows+1]={text="名前を付けて保存…",icon="plus",action=function()Presets.dismiss();Presets.save(true)end}
+    rows[#rows+1]={text="インポート…",icon="import",gap=true,action=function()Presets.dismiss();Presets.import()end}
+    rows[#rows+1]={text="現在値をエクスポート",icon="export",disabled=Presets.isFactory(Presets.current),action=function()Presets.dismiss();Presets.export(false)end}
+    rows[#rows+1]={text="プリセット一覧をエクスポート",icon="export",disabled=#Presets.items==0,action=function()Presets.dismiss();Presets.export(true)end}
+  end
+  return rows
 end
 function Presets.rows()
+  local visible=Presets.visible()
   local c=Presets.rowCache
-  local current=Presets.current and Presets.current.name or ""
-  if c and c.page==Presets.page and c.offset==Presets.offset and c.items==Presets.items
-    and c.count==#Presets.items and c.revision==Presets.revision and c.current==current then return c.rows end
-  local rows=Presets.buildRows()
-  Presets.rowCache={page=Presets.page,offset=Presets.offset,items=Presets.items,count=#Presets.items,
-    revision=Presets.revision,current=current,rows=rows}
+  local offset=math.min(Presets.offset,math.max(0,#Presets.list()-visible))
+  if offset~=Presets.offset then Presets.offset=offset;Presets.pressed=nil;Presets.selected=nil end
+  if c and c.page==Presets.page and c.offset==offset and c.visible==visible
+    and c.revision==Presets.revision and c.current==Presets.current then return c.rows end
+  local rows=Presets.buildRows(visible)
+  Presets.rowCache={page=Presets.page,offset=offset,visible=visible,revision=Presets.revision,current=Presets.current,rows=rows}
   return rows
 end
 function Presets.layout()
   local rows=Presets.rows()
-  local cached=Presets.layoutCache
-  if cached and cached.rows==rows and cached.windowWidth==gfx.w then return cached.x,cached.y,cached.w,cached.h,rows end
-  local w=math.min(Layout.popup.width,gfx.w-12)
-  local x=math.max(6,gfx.w-w-6);local y=Chrome.titleH+2
-  local top=y+Layout.popup.headerHeight
-  for _,r in ipairs(rows) do if r.gap then top=top+9 end;r.y=top;top=top+Layout.popup.rowHeight end
-  local h=top-y+8+(Presets.page=="load" and #Presets.items>Layout.popup.visiblePresets and 18 or 0)
-  Presets.layoutCache={rows=rows,windowWidth=gfx.w,x=x,y=y,w=w,h=h}
-  return x,y,w,h,rows
+  local c=Presets.layoutCache
+  if c and c.rows==rows and c.windowWidth==gfx.w and c.windowHeight==gfx.h then return c.x,c.y,c.w,c.h,rows,c end
+  if c and (c.windowWidth~=gfx.w or c.windowHeight~=gfx.h) then Presets.pressed=nil;Presets.mx=nil end
+  local p=Layout.popup
+  local w=math.max(1,math.min(p.width,gfx.w-12))
+  local x=math.max(0,gfx.w-w-6)
+  local y=math.min(Chrome.titleH+2,math.max(0,gfx.h-p.rowHeight-11))
+  local available=math.max(1,gfx.h-y-3)
+  local header=available>=p.headerHeight+p.rowHeight+8
+  local top=y+(header and p.headerHeight or 0)
+  local nextY=top
+  for _,r in ipairs(rows) do if r.gap then nextY=nextY+9 end;r.y=nextY;nextY=nextY+p.rowHeight end
+  local footer=#Presets.list()>Presets.visible() and 18 or 0
+  local h=math.min(available,nextY-y+8+footer)
+  local bottom=math.max(top+1,y+h-8-footer)
+  c={rows=rows,windowWidth=gfx.w,windowHeight=gfx.h,x=x,y=y,w=w,h=h,
+   header=header,top=top,bottom=bottom,scrollMax=math.max(0,nextY-bottom)}
+  Presets.layoutCache=c
+  Presets.scroll=math.min(Presets.scroll,c.scrollMax)
+  return x,y,w,h,rows,c
+end
+local function first_visible_row()
+  return math.max(1,math.floor((Presets.scroll-9)/Layout.popup.rowHeight)+1)
 end
 function Presets.activate(i)
   local rows=Presets.rows();local row=rows[i]
   if row and not row.disabled then row.action();wake_visuals() end
 end
 function Presets.key(k)
-  if k==27 then Presets.dismiss()
-  elseif k==13 then Presets.activate(Presets.selected or 1)
-  elseif k==1818584692 and Presets.page=="load" then Presets.page="main";Presets.selected=1
+  if k==27 then return Presets.dismiss()
+  elseif k==13 then return Presets.activate(Presets.selected or 1)
+  elseif k==1818584692 and Presets.page=="load" then Presets.page="main";Presets.offset=0;Presets.scroll=0;Presets.selected=1
   elseif k==30064 or k==1685026670 then
     local delta=k==30064 and -1 or 1
     local rows=Presets.rows();local n=(Presets.selected or 1)+delta
-    if Presets.page=="load" and n>#rows and Presets.offset+Layout.popup.visiblePresets<#Presets.items then Presets.offset=Presets.offset+1;n=#rows
-    elseif Presets.page=="load" and n<2 and Presets.offset>0 then Presets.offset=Presets.offset-1;n=2 end
+    local visible=Presets.visible()
+    if delta>0 and n==visible+2 and Presets.offset+visible<#Presets.list() then Presets.offset=Presets.offset+1;n=n-1
+    elseif delta<0 and n==1 and Presets.offset>0 then Presets.offset=Presets.offset-1;n=2 end
     Presets.selected=math.max(1,math.min(#rows,n))
-  end
+    local _,_,_,_,activeRows,layout=Presets.layout()
+    local row=activeRows[Presets.selected]
+    if row and layout.scrollMax>0 then
+      local scroll=Presets.scroll
+      if row.y<layout.top+scroll then scroll=row.y-layout.top
+      elseif row.y+Layout.popup.rowHeight>layout.bottom+scroll then scroll=row.y+Layout.popup.rowHeight-layout.bottom end
+      Presets.scroll=math.min(layout.scrollMax,math.max(0,scroll))
+    end
+  else return end
   wake_visuals()
 end
-function Presets.update(active)
+function Presets.update(active,now)
   if Presets.swallow and ((gfx.mouse_cap or 0)&3)==0 then Presets.swallow=false end
   if not Presets.open then return end
   if host.modal()then
    Presets.down=((gfx.mouse_cap or 0)&1)~=0;Presets.rightDown=((gfx.mouse_cap or 0)&2)~=0;Presets.hoverSince=nil;return
   end
   if not active then Presets.dismiss();return end
-  local x,y,w,h,rows=Presets.layout()
+  local x,y,w,h,rows,layout=Presets.layout()
   local mx,my=gfx.mouse_x,gfx.mouse_y;local down=(gfx.mouse_cap&1)~=0
   local inside=mx>=x and mx<x+w and my>=y and my<y+h
-  local hit=nil
-  if inside then for i,r in ipairs(rows) do if my>=r.y and my<r.y+Layout.popup.rowHeight then hit=i end end end
-  if mx~=Presets.mx or my~=Presets.my then Presets.selected=hit;Presets.mx=mx;Presets.my=my end
+  local moved=mx~=Presets.mx or my~=Presets.my
+  local hit=Presets.hit
+  if moved or layout~=Presets.hitLayout or Presets.scroll~=Presets.hitScroll then
+    hit=nil
+    if inside and my>=layout.top and my<layout.bottom then
+      local relative=my+Presets.scroll
+      for i=first_visible_row(),#rows do
+        local rowY=rows[i].y
+        if rowY>relative then break end
+        if relative<rowY+Layout.popup.rowHeight then hit=i;break end
+      end
+    end
+    Presets.hit,Presets.hitLayout,Presets.hitScroll=hit,layout,Presets.scroll
+  end
+  if moved then Presets.selected=hit;Presets.mx=mx;Presets.my=my end
   local wheel=gfx.mouse_wheel or 0
   if wheel~=0 then
-    if inside and Presets.page=="load" then Presets.offset=math.max(0,math.min(math.max(0,#Presets.items-Layout.popup.visiblePresets),Presets.offset+(wheel>0 and -1 or 1)));Presets.selected=nil end
     gfx.mouse_wheel=0
+    if inside then
+      local direction=wheel>0 and -1 or 1
+      local scroll=math.max(0,math.min(layout.scrollMax,Presets.scroll+direction*Layout.popup.rowHeight))
+      local offset=math.max(0,math.min(math.max(0,#Presets.list()-Presets.visible()),Presets.offset+direction))
+      if scroll~=Presets.scroll or offset~=Presets.offset then
+        Presets.scroll,Presets.offset=scroll,offset
+        Presets.mx=nil;Presets.selected=nil;Presets.pressed=nil;Presets.hoverSince=nil;wake_visuals();return
+      end
+    end
   end
-
   local rightDown=(gfx.mouse_cap&2)~=0
   local rightPressed=rightDown and not Presets.rightDown
   Presets.rightDown=rightDown
@@ -5784,9 +5924,9 @@ function Presets.update(active)
     Presets.selected=hit;Presets.context(rows[hit].preset,mx,my);return
   end
   if rightDown then Presets.hoverSince=nil;return end
-  if Presets.page=="main" and hit==2 and #Presets.items>0 and not down then
-    Presets.hoverSince=Presets.hoverSince or R.time_precise()
-    if R.time_precise()-Presets.hoverSince>=Layout.popup.hoverDelay then Presets.activate(2);Presets.down=down;return end
+  if hit and rows[hit].arrow and not rows[hit].disabled and not down then
+    Presets.hoverSince=Presets.hoverSince or now
+    if now-Presets.hoverSince>=Layout.popup.hoverDelay then Presets.activate(hit);Presets.down=down;return end
   else Presets.hoverSince=nil end
   if down and not Presets.down then
     if not inside then Presets.dismiss() else Presets.pressed=hit end
@@ -5838,33 +5978,50 @@ function UI.fit(text,width)
   bucket[text]={width=width,text=shown}
   return shown
 end
-function Presets.draw()
+function Presets.draw(dirty)
   if not Presets.open then return end
-  local x,y,w,h,rows=Presets.layout()
+  local x,y,w,h,rows,layout=Presets.layout()
   gfx.set(0,0,0,.22);gfx.rect(x+3,y+4,w,h,1)
   gfx.set(C.panel[1],C.panel[2],C.panel[3],1);gfx.rect(x,y,w,h,1)
   gfx.set(C.edge2[1],C.edge2[2],C.edge2[3],.65);gfx.roundrect(x,y,w,h,3,1)
-  font(12/scale,4,false)
-  gfx.set(C.muted[1],C.muted[2],C.muted[3],.9);gfx.x=x+12;gfx.y=y+9
-  local title=Presets.page=="load" and Language.text("プリセット") or (Language.text("現在: ")..(Presets.current and (Presets.isFactory(Presets.current) and Language.text(Presets.current.name) or Presets.current.name) or Language.text("未選択"))..(Presets.dirty() and " *" or ""))
-  gfx.drawstr(UI.fit(title,w-24))
-  gfx.set(C.edge[1],C.edge[2],C.edge[3],.65);gfx.line(x+10,y+30,x+w-10,y+30)
-  font(13/scale,4,false)
-  for i,r in ipairs(rows) do
-    if r.gap then gfx.set(C.edge[1],C.edge[2],C.edge[3],.65);gfx.line(x+10,r.y-5,x+w-10,r.y-5) end
-    if i==Presets.selected and not r.disabled then
-      gfx.set(Chrome.mint[1],Chrome.mint[2],Chrome.mint[3],.18);gfx.rect(x+1,r.y,w-2,Layout.popup.rowHeight,1)
-      gfx.set(Chrome.mint[1],Chrome.mint[2],Chrome.mint[3],.8);gfx.rect(x+1,r.y,2,Layout.popup.rowHeight,1)
-    end
-    gfx.set(C.text[1],C.text[2],C.text[3],r.disabled and .3 or .94)
-    Presets.icon(r.icon,x+13,r.y+8)
-    gfx.x=x+39;gfx.y=r.y+7;gfx.drawstr(UI.fit(r.literal and r.text or Language.text(r.text),w-65))
-    if r.arrow then gfx.line(x+w-18,r.y+10,x+w-14,r.y+14);gfx.line(x+w-14,r.y+14,x+w-18,r.y+18) end
+  if layout.header then
+    font(12/scale,4,false)
+    gfx.set(C.muted[1],C.muted[2],C.muted[3],.9);gfx.x=x+12;gfx.y=y+9
+    local title=Presets.page=="load" and Language.text("プリセット") or (Language.text("現在: ")..(Presets.current and (Presets.isFactory(Presets.current) and Language.text(Presets.current.name) or Presets.current.name) or Language.text("未選択"))..(dirty and " *" or ""))
+    gfx.drawstr(UI.fit(title,w-24))
+    gfx.set(C.edge[1],C.edge[2],C.edge[3],.65);gfx.line(x+10,y+30,x+w-10,y+30)
   end
-  if Presets.page=="load" and #Presets.items>Layout.popup.visiblePresets then
+  local clipped=layout.scrollMax>0
+  if clipped then gfx.pushClip(x,layout.top,w,layout.bottom-layout.top) end
+  font(13/scale,4,false)
+  for i=first_visible_row(),#rows do
+    local r=rows[i]
+    local rowY=r.y-Presets.scroll
+    if rowY>=layout.bottom then break end
+    if rowY+Layout.popup.rowHeight>layout.top then
+      if r.gap then gfx.set(C.edge[1],C.edge[2],C.edge[3],.65);gfx.line(x+10,rowY-5,x+w-10,rowY-5) end
+      if i==Presets.selected and not r.disabled then
+        gfx.set(Chrome.mint[1],Chrome.mint[2],Chrome.mint[3],.18);gfx.rect(x+1,rowY,w-2,Layout.popup.rowHeight,1)
+        gfx.set(Chrome.mint[1],Chrome.mint[2],Chrome.mint[3],.8);gfx.rect(x+1,rowY,2,Layout.popup.rowHeight,1)
+      end
+      gfx.set(C.text[1],C.text[2],C.text[3],r.disabled and .3 or .94)
+      Presets.icon(r.icon,x+13,rowY+8)
+      gfx.x=x+39;gfx.y=rowY+7;gfx.drawstr(UI.fit(r.literal and r.text or Language.text(r.text),w-65))
+      if r.arrow then gfx.line(x+w-18,rowY+10,x+w-14,rowY+14);gfx.line(x+w-14,rowY+14,x+w-18,rowY+18) end
+    end
+  end
+  if clipped then
+    gfx.popClip()
+    local span=layout.bottom-layout.top
+    local thumb=math.min(span,math.max(3,span*span/(span+layout.scrollMax)))
+    gfx.set(C.muted[1],C.muted[2],C.muted[3],.55)
+    gfx.rect(x+w-4,layout.top+(span-thumb)*Presets.scroll/layout.scrollMax,2,thumb,1)
+  end
+  local count,visible=#Presets.list(),Presets.visible()
+  if count>visible then
     font(10/scale,4,false)
     gfx.set(C.muted[1],C.muted[2],C.muted[3],.8);gfx.x=x+12;gfx.y=y+h-19
-    gfx.drawstr(string.format(Language.text("%d–%d / %d   スクロールで選択"),Presets.offset+1,math.min(Presets.offset+Layout.popup.visiblePresets,#Presets.items),#Presets.items))
+    gfx.drawstr(string.format(Language.text("%d–%d / %d   スクロールで選択"),Presets.offset+1,Presets.offset+visible,count))
   end
 end
 
@@ -5974,17 +6131,23 @@ function B.attach(h)
  host=h;R=h.R;C=h.C;Chrome=h.Chrome;Chameleon=h.Chameleon
  B.language=Language;B.presets=Presets;B.ui=UI;B.host=h
  Presets.factory={name='ファクトリーデフォルト',factory=true,values=B.copy(h.defaults)}
- local n=math.min(200,math.max(0,tonumber(R.GetExtState(h.section,'preset_count')) or 0));local names={}
+ local n=math.min(200,math.max(0,math.floor(tonumber(R.GetExtState(h.section,'preset_count')) or 0)));local names={}
  for i=1,n do
   local raw=R.GetExtState(h.section,'preset_'..i):gsub('%%0A','\n'):gsub('%%0D','\r'):gsub('%%25','%%')
-  local p=Presets.decode(raw);if p and not Presets.isFactory(p) and not names[p.name] then Presets.items[#Presets.items+1]=p;names[p.name]=true end
- end;table.sort(Presets.items,function(a,b)return a.name<b.name end)
+  local p=Presets.decode(raw,true)
+  if p and not Presets.isFactory(p) and not names[p.name] then
+   p.storedIndex=i;Presets.slots[i]=p
+   Presets.items[#Presets.items+1]=p;names[p.name]=true
+  end
+ end
+ if #Presets.items~=n then Presets.sparseCount=n end
+ Presets.sort()
 end
 function B.blocked()
  return gfx.contextMenuOpen()or Presets.open or Presets.swallow or (gfx.mouse_y>=0 and gfx.mouse_y<26)
 end
 function B.key(k)
- if k<0 then return k end
+ if k<=0 then return k end
  if Presets.open then Presets.key(k);return 0 end
 
  return k
@@ -5994,8 +6157,7 @@ function B.tick(now)
  if B.windowW~=gfx.w or B.windowH~=gfx.h then B.windowW,B.windowH=gfx.w,gfx.h;B.lastRect=nil;wake_visuals() end
  B.viewport(host.geometry(),gfx.ext_retina or 1)
  local active=host.active()
- if Presets.open or Presets.swallow then Presets.update(active) end
- if Presets.open and Presets.hoverSince and now>=Presets.hoverSince+1 then wake_visuals() end
+ if Presets.open or Presets.swallow then Presets.update(active,now) end
  if B.noticeUntil and now>=B.noticeUntil then B.noticeUntil=nil;B.notice=nil;wake_visuals() end
  local phase=host.editing() and (now%1<.5) or false
  if B.caretPhase~=phase then B.caretPhase=phase;wake_visuals() end
@@ -6022,7 +6184,7 @@ function B.bar()
  scale,ox,oy=host.geometry()
  local blocked=Presets.open or Presets.swallow or host.modal()
  custom_titlebar(blocked)
- Presets.draw()
+ Presets.draw(Presets.open and Presets.dirty())
 gfx.textRoute(false)
 end
 
