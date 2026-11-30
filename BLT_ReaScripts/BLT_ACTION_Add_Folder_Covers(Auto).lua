@@ -1090,7 +1090,8 @@ local function restore_known_tracks(p, drivers)
   for item, state in pairs(drivers or cover_states) do
     if drivers then state = state.state;item = state.item end
     if R.ValidatePtr2(p, item, 'MediaItem*') and R.GetMediaItemTrack(item) ~= state.track
-        and R.ValidatePtr2(p, state.track, 'MediaTrack*') and is_blank(item) and string_info(item, TAG) == TAG_VALUE then
+        and R.ValidatePtr2(p, state.track, 'MediaTrack*') and is_blank(item)
+        and string_info(item, TAG) == TAG_VALUE and string_info(item, 'GUID') == state.guid then
       return_to_track(p, item, state.track);changed = true
     end
   end
@@ -1162,7 +1163,13 @@ local function snapshot(p, pause)
       if old.home_id == '' or old.home_id == row.key then
         retained[#retained + 1] = old
       elseif by_guid[old.home_id] then
-        return_to_track(p, old.item, by_guid[old.home_id].track);returned = true
+        if last_rows and not last_rows.by_track[row.track] and not last_rows.all_items[old.guid] then
+          -- A native track copy inherits the old ownership keys, but has new item GUIDs.
+          old.copied_track = true
+          retained[#retained + 1] = old
+        else
+          return_to_track(p, old.item, by_guid[old.home_id].track);returned = true
+        end
       end
       -- A cover with an unavailable original track is kept intact but is not
       -- adopted or deleted on an unrelated track (for example after a paste).
@@ -2205,11 +2212,8 @@ local function make_plan(rows)
         elseif not old.locked and (math.abs(old.s - group.s) > EPS or math.abs(old.e - group.e) > EPS) then
           plan.move[#plan.move + 1] = {row = row, group = group, item = old.item}
         end
-        if old and not old.locked and old.source_id ~= group.source_id then
+        if old and (not old.locked or old.copied_track) and old.source_id ~= group.source_id then
           plan.source_id[#plan.source_id + 1] = {row = row, group = group, item = old.item}
-        end
-        if old and not old.locked and old.home_id ~= row.key then
-          plan.track_id[#plan.track_id + 1] = {row = row, item = old.item}
         end
         if old and not old.locked and display then
           plan.display[#plan.display + 1] = {row = row, item = old.item, old = old, name = old.display_name, previous = previous}
@@ -2219,6 +2223,9 @@ local function make_plan(rows)
         if not used[old.item] then
           if not writable_cover(old) then return nil end
           if not old.locked then plan.remove[#plan.remove + 1] = {row = row, item = old.item} end
+        end
+        if old.home_id ~= row.key and (old.locked and old.copied_track or used[old.item] and not old.locked) then
+          plan.track_id[#plan.track_id + 1] = {row = row, item = old.item}
         end
       end
     end

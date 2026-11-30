@@ -8109,7 +8109,7 @@ end
 function A.refresh_targets()
  if A.busy then return false end
  local ok,files=pcall(Model.previewdetails,R,m)
- A.targetsRevision=target_revision();A.targetsDirty=false;A.countAt=nil
+ A.targetsRevision=target_revision();A.targetsDirty=false;A.rangeTargetsPending=nil;A.countAt=nil
  if not ok or type(files)~='table'then
   A.targetsError=true;status('出力先を取得できません。',true);return false
  end
@@ -8149,20 +8149,56 @@ local function output()
  end
  if #A.files==0 then label(A.targetsError and'出力先を取得できません。'or'レンダー対象がありません。',x,224,13,C.faint,1,w,25)end
 end
-local function poll_count(now)
- if not A.busy and not E and not A.renderConfirm and now>=(A.countDue or 0)and(not A.countAt or now-A.countAt>1)then
-  local revision=target_revision()
-  local targetsChanged=A.tab==6 and(A.targetsDirty or A.targetsRevision==nil or revision~=A.targetsRevision)
-  if not A.countAt or revision~=A.countRevision or targetsChanged then
-   local before,err=A.fileCount,A.countError
-   local oldGroups=A.channelCounts;local ok,count,groups=pcall(Model.count,R,m);A.fileCount=ok and count or nil;A.channelCounts=ok and groups or nil;A.countError=not ok and tostring(count)or nil
-   if ok and groups and(not oldGroups or oldGroups.mono~=groups.mono or oldGroups.stereo~=groups.stereo or oldGroups.multi~=groups.multi)then redraw_dirty=true end
-   if A.fileCount~=before or A.countError~=err then redraw_dirty=true end
-   if targetsChanged and not A.targetList.drag then A.refresh_targets()end
-   A.countRevision=target_revision()
-  end
-  A.countAt=now
+function A.poll_range_selection(now)
+ local s=m.state
+ local bounds=s.n.RENDER_BOUNDSFLAG
+ if (bounds~=5 and bounds~=7) or Model.itemsource(s) or Model.razorsource(s) or (bounds==7 and Model.matrixsource(s)) then
+  A.rangeSelection=nil;return false
  end
+ local watch=A.rangeSelection
+ local changed=not watch or watch.bounds~=bounds
+ if changed then
+  watch={bounds=bounds};A.rangeSelection=watch
+ elseif now<watch.next then return false end
+ local project=m.project
+ local total=R.GetNumRegionsOrMarkers(project)
+ local read=R.GetRegionOrMarkerInfo_Value
+ local isRegion=bounds==5
+ local oldCount,count=#watch,0
+ watch.next=now+max(.06,total/12000)
+ for i=0,total-1 do
+  local ptr=R.GetRegionOrMarker(project,i,'')
+  if ptr and read(project,ptr,'B_UISEL')~=0 and (read(project,ptr,'B_ISREGION')~=0)==isRegion then
+   count=count+1
+   local id=read(project,ptr,'I_NUMBER')
+   if watch[count]~=id then watch[count]=id;changed=true end
+  end
+ end
+ for i=oldCount,count+1,-1 do watch[i]=nil end
+ return changed or count~=oldCount
+end
+local function poll_count(now)
+ if A.busy or E or A.renderConfirm or now<(A.countDue or 0) then return end
+ local selectionChanged=A.poll_range_selection(now)
+ if selectionChanged and A.tab==6 then A.targetsDirty=true;A.rangeTargetsPending=true end
+ local canRefreshSelection=A.tab==6 and A.rangeTargetsPending and not A.targetList.drag
+ if not selectionChanged and not canRefreshSelection and A.countAt and now-A.countAt<=1 then return end
+ local revision=target_revision()
+ local targetsChanged=A.tab==6 and(A.targetsDirty or A.targetsRevision==nil or revision~=A.targetsRevision)
+ if selectionChanged or not A.countAt or revision~=A.countRevision or targetsChanged then
+  local before,err=A.fileCount,A.countError
+  local oldGroups=A.channelCounts
+  local ok,count,groups=pcall(Model.count,R,m)
+  A.fileCount=ok and count or nil;A.channelCounts=ok and groups or nil;A.countError=not ok and tostring(count)or nil
+  if ok and groups and(not oldGroups or oldGroups.mono~=groups.mono or oldGroups.stereo~=groups.stereo or oldGroups.multi~=groups.multi)then redraw_dirty=true end
+  if A.fileCount~=before or A.countError~=err then redraw_dirty=true end
+  if targetsChanged and not A.targetList.drag then
+   A.refresh_targets()
+   revision=A.targetsRevision
+  end
+  A.countRevision=revision
+ end
+ A.countAt=now
 end
 local function visual_step(now,active,dragging)
  animation_speed=active and visual_speed(now)or 0;animations_active=animation_speed>0
@@ -8297,6 +8333,7 @@ function A.follow_project()
  A.files={};A.fileCount=nil;A.channelCounts=nil;A.countError=nil
  A.targetsError=nil;A.targetsRevision=nil;A.countRevision=nil
  A.countAt=nil;A.countDue=0;A.targetsDirty=true
+ A.rangeSelection=nil;A.rangeTargetsPending=nil
  A.targetList.drag=nil;A.targetList.scroll=0
  BLT.invalidate();status('待機中')
  A.sessionDue=R.time_precise()+.5;next_draw_time=0
