@@ -820,6 +820,7 @@ local bindings = {}
 local display_names = {}
 local cover_states = {}
 local deleted_sets, copied_sets = {}, {}
+local next_project_sweep = 0
 local stopped = false
 local arrange_pending = false
 local function request_arrange() arrange_pending = true end
@@ -1096,6 +1097,7 @@ local function restore_known_tracks(p, drivers)
     end
   end
   if changed then request_arrange() end
+  return changed
 end
 
 -- A single track/item traversal supplies every ancestor, with no synthetic-item feedback.
@@ -1253,12 +1255,72 @@ local function refresh_rows(p, cached)
   return rows
 end
 
-local function sync_removed_covers(p, rows, suppress_delete, cancel_copy, history)
+local function replaced_cover(row, state)
+  local prior = last_rows and last_rows.audit_by_item[state.item]
+  local source = prior and prior.cover and prior.cover.source_id
+  if not prior then return false end
+  for _, candidate in ipairs(row.owned) do
+    if not last_rows.all_items[candidate.guid] and math.abs(candidate.s - state.s) <= EPS
+        and (math.abs(candidate.e - state.e) <= EPS or source and source ~= '' and candidate.source_id == source) then
+      return true
+    end
+  end
+  return false
+end
+
+local function restore_positions(entries)
+  for i = #entries, 1, -1 do
+    local entry = entries[i]
+    pcall(R.SetMediaItemInfo_Value, entry.item, 'D_POSITION', entry.position)
+  end
+end
+
+local function delete_children(targets, message, present, moves)
+  if #targets == 0 and (not moves or #moves == 0) then return false end
+  local removed = 0
+  local ok, err = xpcall(function()
+    if moves then
+      for _, entry in ipairs(moves) do
+        assert(R.SetMediaItemInfo_Value(entry.item, 'D_POSITION', entry.target), 'Cannot restore native folder copy source.')
+        assert(math.abs(R.GetMediaItemInfo_Value(entry.item, 'D_POSITION') - entry.target) <= EPS,
+          'Native folder copy source did not return to its original position.')
+      end
+    end
+    for i, child in ipairs(targets) do
+      assert(R.DeleteTrackMediaItem(child.track, child.item), message)
+      removed = i
+      if present then present[child.guid] = nil end
+    end
+  end, debug.traceback)
+  if not ok then
+    if moves then restore_positions(moves) end
+    for i = 1, removed do
+      local child = targets[i]
+      pcall(function()
+        local item = assert(R.AddMediaItemToTrack(child.track))
+        assert(R.SetItemStateChunk(item, child.chunk, false))
+      end)
+    end
+    error(err, 0)
+  end
+  request_arrange()
+  return true
+end
+
+local function sync_removed_covers(p, rows, suppress_delete, cancel_copy, history, cancelled_covers)
   local saved, present, changed = deleted_sets[p], rows.all_items, false
 
   -- Native Undo may restore only the deleted parent item. Restore any original
   -- children missing from that undo snapshot, without creating an extra entry.
+  local restoring
   if saved then
+    for guid, children in pairs(saved) do
+      if present[guid] and (not children.copy_anchor or present[children.copy_anchor]) then
+        restoring = true;break
+      end
+    end
+  end
+  if restoring then
     local restored, completed, native = {}, {}, {}
     local ok, err = xpcall(function()
       for guid, children in pairs(saved) do
@@ -1278,8 +1340,8 @@ local function sync_removed_covers(p, rows, suppress_delete, cancel_copy, histor
           end
           if children.copy_native then
             local delta = R.GetMediaItemInfo_Value(parent, 'D_POSITION') - children.copy_source_s
-            for guid, source in pairs(children.copy_native) do
-              local item = present[guid]
+            for source_guid, source in pairs(children.copy_native) do
+              local item = present[source_guid]
               if item and R.GetMediaItemTrack(item) == source.track then
                 local before = R.GetMediaItemInfo_Value(item, 'D_POSITION')
                 if math.abs(before - source.s) <= EPS and math.abs(delta) > EPS then
@@ -1295,27 +1357,24 @@ local function sync_removed_covers(p, rows, suppress_delete, cancel_copy, histor
       end
     end, debug.traceback)
     if not ok then
-      for i = #native, 1, -1 do pcall(R.SetMediaItemInfo_Value, native[i].item, 'D_POSITION', native[i].position) end
+      restore_positions(native)
       for i = #restored, 1, -1 do pcall(R.DeleteTrackMediaItem, restored[i].track, restored[i].item) end
       error(err, 0)
     end
     for _, guid in ipairs(completed) do
       local children = saved[guid]
-      if children.copy then
-        local records = copied_sets[p] or {};copied_sets[p] = records
-        local members = children.copy_members or children
-        for _, child in ipairs(members) do child.item = present[child.guid] end
-        records[guid] = {item = present[guid], children = members, anchor = children.copy_anchor,
+      local record = children.deleted_copy
+      if children.copy_members then
+        record = {children = children.copy_members, anchor = children.copy_anchor,
           native_sources = children.copy_native, source_s = children.copy_source_s}
-      elseif children.deleted_copy then
+      end
+      if record then
         local records = copied_sets[p] or {};copied_sets[p] = records
-        local record = children.deleted_copy;record.item = present[guid]
-        for _, child in ipairs(record.children) do child.item = present[child.guid] end
-        records[guid] = record
+        record.item = present[guid];records[guid] = record
       end
       saved[guid] = nil
     end
-    if not next(saved) then deleted_sets[p] = nil end
+    if not next(saved) then deleted_sets[p], saved = nil, nil end
     if changed then request_arrange();return true end
   end
   if saved and ((not rows.dirty and rows.added_items) or history ~= history_index) then
@@ -1333,9 +1392,9 @@ local function sync_removed_covers(p, rows, suppress_delete, cancel_copy, histor
     end
     for guid, children in pairs(saved) do
       local missing = not present[guid] or children.copy_anchor and not present[children.copy_anchor]
-      if missing and (children.copy or not history or not children.deleted_at or history >= children.deleted_at) then
-        local known = {};for _, child in ipairs(children) do known[child.guid] = true end
-        for _, child in ipairs(children.copy and (children.copy_members or children) or children) do
+      if missing and (children.copy_members or not history or not children.deleted_at or history >= children.deleted_at) then
+        local known
+        for _, child in ipairs(children.copy_members or children) do
           local item = present[child.guid]
           if item and not live[child.guid] then
             local entry = seen[child.guid]
@@ -1345,46 +1404,49 @@ local function sync_removed_covers(p, rows, suppress_delete, cancel_copy, histor
               entry = {item = item, guid = child.guid, track = R.GetMediaItemTrack(item), chunk = chunk}
               targets[#targets + 1] = entry;seen[child.guid] = entry
             end
-            if not known[child.guid] then additions[#additions + 1] = {children = children, entry = entry};known[child.guid] = true end
+            if children.copy_members then
+              if not known then
+                known = {};for _, member in ipairs(children) do known[member.guid] = true end
+              end
+              if not known[child.guid] then
+                additions[#additions + 1] = {children = children, entry = entry};known[child.guid] = true
+              end
+            end
           end
         end
       end
     end
-    local removed = 0
-    local ok, err = xpcall(function()
-      for i, entry in ipairs(targets) do
-        assert(R.DeleteTrackMediaItem(entry.track, entry.item), 'Cannot remove stale deleted cover child after Undo.')
-        removed = i;present[entry.guid] = nil
-      end
-    end, debug.traceback)
-    if not ok then
-      for i = 1, removed do
-        local entry = targets[i]
-        pcall(function()
-          local item = assert(R.AddMediaItemToTrack(entry.track))
-          assert(R.SetItemStateChunk(item, entry.chunk, false))
-        end)
-      end
-      error(err, 0)
-    end
+    local changed = delete_children(targets, 'Cannot remove stale deleted cover child after Undo.', present)
     for _, addition in ipairs(additions) do addition.children[#addition.children + 1] = addition.entry end
-    if removed > 0 then request_arrange();return true end
+    if changed then return true end
   end
-  local copies = copied_sets[p]
+  local copies, missing_copies = copied_sets[p], nil
   if copies then
-    local live, live_native, missing = {}, {}, {}
+    for guid, record in pairs(copies) do
+      if not present[guid] or record.anchor and not present[record.anchor] then
+        missing_copies = missing_copies or {};missing_copies[#missing_copies + 1] = guid
+      end
+    end
+  end
+  if missing_copies then
+    local live, live_native = {}, {}
     for guid, record in pairs(copies) do
       if present[guid] and (not record.anchor or present[record.anchor]) then
         for _, child in ipairs(record.children) do live[child.guid] = true end
-        for guid in pairs(record.native_sources or {}) do live_native[guid] = true end
-      else missing[#missing + 1] = guid end
+        if record.native_sources then
+          for source in pairs(record.native_sources) do live_native[source] = true end
+        end
+      end
     end
-    local targets, batches, seen, native = {}, {}, {}, {}
-    for _, guid in ipairs(missing) do
+    local targets, batches, seen, native, returning = {}, {}, {}, {}, {}
+    for _, guid in ipairs(missing_copies) do
       local record = copies[guid]
       local cancelled = cancel_copy or record.pending and (not history or not record.history or history <= record.history)
       if cancelled then
-        local children = {copy = true, copy_anchor = record.anchor, copy_members = record.children,
+        cancelled_covers = cancelled_covers or {}
+        cancelled_covers[guid] = true
+        if record.anchor then cancelled_covers[record.anchor] = true end
+        local children = {copy_anchor = record.anchor, copy_members = record.children,
           copy_native = record.native_sources, copy_source_s = record.source_s}
         local state = cover_states[record.item]
         local delta = state and state.s - record.source_s or 0
@@ -1392,12 +1454,18 @@ local function sync_removed_covers(p, rows, suppress_delete, cancel_copy, histor
           local item = present[source_guid]
           if item and not live_native[source_guid] and R.GetMediaItemTrack(item) == source.track then
             local before = R.GetMediaItemInfo_Value(item, 'D_POSITION')
-            if math.abs(delta) > EPS and math.abs(before - source.s - delta) <= EPS then
+            if not returning[source_guid] and math.abs(delta) > EPS and math.abs(before - source.s - delta) <= EPS then
               native[#native + 1] = {item = item, position = before, target = source.s}
+              returning[source_guid] = true
             end
           end
         end
-        for _, child in ipairs(copies[guid].children) do
+        batches[guid] = children
+      else batches[guid] = {deleted_copy = record, deleted_at = history} end
+    end
+    for _, children in pairs(batches) do
+      if children.copy_members then
+        for _, child in ipairs(children.copy_members) do
           local item = present[child.guid]
           if item and not live[child.guid] then
             local backup = seen[child.guid]
@@ -1410,46 +1478,24 @@ local function sync_removed_covers(p, rows, suppress_delete, cancel_copy, histor
             children[#children + 1] = backup
           end
         end
-        batches[guid] = children
-      else batches[guid] = {deleted_copy = copies[guid], deleted_at = history} end
-    end
-    local removed = 0
-    local ok, err = xpcall(function()
-      for _, entry in ipairs(native) do
-        assert(R.SetMediaItemInfo_Value(entry.item, 'D_POSITION', entry.target), 'Cannot restore native folder copy source.')
       end
-      for i, child in ipairs(targets) do
-        assert(R.DeleteTrackMediaItem(child.track, child.item), 'Cannot remove cancelled folder copy.')
-        removed = i;present[child.guid] = nil
-      end
-    end, debug.traceback)
-    if not ok then
-      for i = #native, 1, -1 do pcall(R.SetMediaItemInfo_Value, native[i].item, 'D_POSITION', native[i].position) end
-      for i = 1, removed do
-        local child = targets[i]
-        pcall(function()
-          local item = assert(R.AddMediaItemToTrack(child.track))
-          assert(R.SetItemStateChunk(item, child.chunk, false))
-        end)
-      end
-      error(err, 0)
     end
-    if next(batches) then
-      saved = deleted_sets[p] or {};deleted_sets[p] = saved
-      for guid, children in pairs(batches) do saved[guid] = children end
-    end
-    for _, guid in ipairs(missing) do copies[guid] = nil end
+    local changed = delete_children(targets, 'Cannot remove cancelled folder copy.', present, native)
+    saved = deleted_sets[p] or {};deleted_sets[p] = saved
+    for guid, children in pairs(batches) do saved[guid] = children;copies[guid] = nil end
     if not next(copies) then copied_sets[p] = nil end
-    if removed > 0 or #native > 0 then request_arrange();return true end
+    if changed then return true, cancelled_covers end
   end
-  if suppress_delete then return false end
+  if suppress_delete then return false, cancelled_covers end
 
   local missing
   for _, state in pairs(cover_states) do
     local row = rows.by_track[state.track]
-    if not present[state.guid] and row and row.depth > 0 and not state.locked
+    if not present[state.guid] and not (cancelled_covers and cancelled_covers[state.guid])
+        and row and row.depth > 0 and not state.locked
         and not R.ValidatePtr2(p, state.item, 'MediaItem*')
-        and R.GetMediaTrackInfo_Value(state.track, 'I_FOLDERCOMPACT') > 0 then
+        and R.GetMediaTrackInfo_Value(state.track, 'I_FOLDERCOMPACT') > 0
+        and not replaced_cover(row, state) then
       missing = missing or {};missing[#missing + 1] = state
     end
   end
@@ -1505,26 +1551,10 @@ local function sync_removed_covers(p, rows, suppress_delete, cancel_copy, histor
       end
     end
   end
-  local removed = 0
-  local ok, err = xpcall(function()
-    for i, child in ipairs(targets) do
-      assert(R.DeleteTrackMediaItem(child.track, child.item), 'Cannot delete closed cover child.')
-      removed = i
-    end
-  end, debug.traceback)
-  if not ok then
-    for i = 1, removed do
-      local child = targets[i]
-      pcall(function()
-        local item = assert(R.AddMediaItemToTrack(child.track))
-        assert(R.SetItemStateChunk(item, child.chunk, false))
-      end)
-    end
-    error(err, 0)
-  end
+  delete_children(targets, 'Cannot delete closed cover child.')
   saved = deleted_sets[p] or {};deleted_sets[p] = saved
   for guid, children in pairs(batches) do saved[guid] = children end
-  request_arrange();return true
+  return true
 end
 
 local function begin_gesture()
@@ -1747,8 +1777,9 @@ local function move_changed_covers(p)
       if valid then session.drivers[#session.drivers + 1] = {state = state, active = true} end
     end
   end
+  if #session.drivers == 0 then return false end
   table.sort(session.drivers, function(a, b) return #a.state.children > #b.state.children end)
-  if #session.drivers > 0 then move_gesture_children(p, session) end
+  return move_gesture_children(p, session)
 end
 
 -- Keep original child GUID sets for the entire drag. Passing another group must
@@ -2016,7 +2047,7 @@ local function copy_covers(p, rows, session, history, pending)
   end
   if #plans == 0 then return end
   table.sort(plans, function(a, b) return #a.source.children > #b.source.children end)
-  local chunks, signatures, pool, used, created, links = {}, {}, {}, {}, {}, {}
+  local chunks, signatures, pool, used, created, owned, links = {}, {}, {}, {}, {}, {}, {}
   local function chunk(item)
     if not chunks[item] then
       local ok, text = R.GetItemStateChunk(item, '', false)
@@ -2054,6 +2085,7 @@ local function copy_covers(p, rows, session, history, pending)
   local function clone(item, track, position)
     local result = assert(R.AddMediaItemToTrack(track), 'Cannot create folder copy.')
     created[#created + 1] = {item = result, track = track}
+    owned[result] = true
     assert(R.SetItemStateChunk(result, clone_chunk(chunk(item)), false), 'Cannot copy folder item information.')
     assert(R.SetMediaItemInfo_Value(result, 'D_POSITION', position), 'Cannot position folder copy.')
     return result
@@ -2152,13 +2184,10 @@ local function copy_covers(p, rows, session, history, pending)
     register(plan.base, plan.source, plan.originals, false)
     local state = register(plan.item, plan.source, plan.children, true)
     moving[plan.item] = state
-    local entries, seen, native = {}, {}, {}
-    for _, list in ipairs({plan.originals, plan.children}) do
-      for _, entry in ipairs(list) do
-        if not last_rows.all_items[entry.guid] and not seen[entry.guid] then entries[#entries + 1] = entry;seen[entry.guid] = true end
-      end
-    end
+    local entries, native = {}, {}
+    -- A matching native item is useful for deduplication, but only our own clones are safe to remove.
     for i, child in ipairs(plan.children) do
+      if owned[child.item] then entries[#entries + 1] = child end
       if last_rows.all_items[child.guid] then native[child.guid] = plan.source.children[i] end
     end
     if not plan.owner then records[state.guid] = {item = state.item, children = entries, anchor = plan.anchor,
@@ -2543,12 +2572,30 @@ local function wait_for_import(p, count, revision, history, editing)
   return false, true
 end
 
+local function prune_closed_projects(active, switched)
+  local deleted, copied = next(deleted_sets), next(copied_sets)
+  if (not deleted or deleted == active and not next(deleted_sets, deleted))
+      and (not copied or copied == active and not next(copied_sets, copied)) then return end
+  local now = R.time_precise()
+  if not switched and now < next_project_sweep then return end
+  next_project_sweep = now + 1
+  local open, index = {}, 0
+  while true do
+    local p = R.EnumProjects(index, '')
+    if not p then break end
+    open[p] = true;index = index + 1
+  end
+  for p in pairs(deleted_sets) do if not open[p] then deleted_sets[p] = nil end end
+  for p in pairs(copied_sets) do if not open[p] then copied_sets[p] = nil end end
+end
+
 local function update()
   local p = R.EnumProjects(-1, '')
+  local changed_project = p ~= project
+  prune_closed_projects(p, changed_project)
   if not p then return end
   local revision = R.GetProjectStateChangeCount(p)
-  local changed_project = p ~= project
-  if p ~= project then
+  if changed_project then
     initialScan:reset();initializing(nil)
     project, applied_revision, history_index, import_wait = p, nil, nil, nil
     bindings, display_names, cover_states, last_rows, gesture = {}, {}, {}, nil, nil
@@ -2570,55 +2617,63 @@ local function update()
     end
   end
   local released = was_editing and not editing;was_editing = editing
-  local redo = R.Undo_CanRedo2(p)
+  local counts_changed = not last_rows or item_count ~= last_rows.item_count
+  local audit = not changed_project and applied_revision == revision and not editing and not gesture
+    and not released and not counts_changed and not import_wait
+  if audit then
+    constrain_input(p, flags, revision)
+    if not audit_changed(p, R.time_precise()) then return end
+  end
   -- Available redo history describes an older action, not the current mouse
   -- operation. REAPER may retain it until a new drag is committed on release.
   -- A live move/edge edit must still use its original child set and geometry.
   local current_history = R.Undo_GetCurEntry and R.Undo_GetCurEntry(p)
   local backward = current_history and history_index and current_history < history_index
   local forward = current_history and history_index and current_history > history_index
-  local undoing = not editing and (backward or redo and redo ~= '' and not forward)
+  local redo = not editing and not backward and not forward and R.Undo_CanRedo2(p)
+  local undoing = not editing and (backward or redo and redo ~= '')
   local suppress_delete = backward or (not R.Undo_GetCurEntry and undoing)
   if undoing then gesture = nil end
-  local counts_changed = not last_rows or item_count ~= last_rows.item_count
   local waiting, imported = wait_for_import(p, item_count, revision, current_history, editing)
   if waiting then return end
-  constrain_input(p, flags, revision)
-  local silent = false
-  if not changed_project and applied_revision == revision and not editing and not gesture and not released and not counts_changed then
-    silent = audit_changed(p, R.time_precise());if not silent then return end
-  end
+  if not audit then constrain_input(p, flags, revision) end
   if not editing then restore_known_tracks(p) end
   if moving and not gesture and not undoing and next(cover_states) then gesture = begin_gesture() end
-  local rows, copy_session, restoring_copy = initial_rows
+  local rows, copy_session, restoring_copy, cancelled_covers = initial_rows
   local replaced = gesture and gesture.missing
   if copied_sets[p] and (counts_changed or released or undoing or suppress_delete or replaced) then
     rows = rows or snapshot(p)
     for guid, record in pairs(copied_sets[p]) do
       if not rows.all_items[guid] or record.anchor and not rows.all_items[record.anchor] then
-        sync_removed_covers(p, rows, true, undoing or suppress_delete, current_history)
-        rows = snapshot(p);gesture = nil;break
+        local changed
+        changed, cancelled_covers = sync_removed_covers(p, rows, true, undoing or suppress_delete, current_history)
+        if changed then rows = snapshot(p) end
+        gesture = nil;break
       end
     end
   end
   if last_rows and (item_count > last_rows.item_count or replaced) and not undoing then
-    rows = snapshot(p)
+    rows = rows or snapshot(p)
     for guid, children in pairs(deleted_sets[p] or {}) do
-      if children.copy and rows.all_items[guid] and (not children.copy_anchor or rows.all_items[children.copy_anchor]) then
+      if children.copy_members and rows.all_items[guid] and (not children.copy_anchor or rows.all_items[children.copy_anchor]) then
         restoring_copy = true;break
       end
     end
     if restoring_copy then
-      sync_removed_covers(p, rows, true, false, current_history);rows = snapshot(p);bindings = {}
+      if sync_removed_covers(p, rows, true, false, current_history) then rows = snapshot(p) end
+      bindings = {}
     else
       copy_session = copy_covers(p, rows, gesture, current_history, moving)
       if copy_session then copy_session.missing = nil;rows = snapshot(p);if moving then gesture = copy_session end end
     end
   end
   if gesture then
-    restore_known_tracks(p, gesture.drivers)
-    if move_gesture_children(p, gesture) and rows then rows = snapshot(p) end
-  elseif not restoring_copy and not editing and not imported and not changed_project and (revision ~= applied_revision or silent or counts_changed) then move_changed_covers(p) end
+    local returned = restore_known_tracks(p, gesture.drivers)
+    if (move_gesture_children(p, gesture) or returned) and rows then rows = snapshot(p) end
+  elseif not restoring_copy and not editing and not imported and not changed_project
+      and (revision ~= applied_revision or audit or counts_changed) then
+    if move_changed_covers(p) and rows then rows = snapshot(p) end
+  end
   if editing and last_rows and not rows and not undoing and not counts_changed then
     rows = refresh_rows(p, last_rows)
     if rows == false then
@@ -2629,7 +2684,8 @@ local function update()
   rows = rows or snapshot(p)
   if R.EnumProjects(-1, '') ~= p then return end
   local uncommitted_addition = rows.added_items and (current_history == nil or history_index == nil or current_history == history_index)
-  if sync_removed_covers(p, rows, changed_project or suppress_delete or imported or uncommitted_addition, undoing or suppress_delete, current_history) then rows = snapshot(p) end
+  if sync_removed_covers(p, rows, changed_project or suppress_delete or imported or uncommitted_addition,
+      undoing or suppress_delete, current_history, cancelled_covers) then rows = snapshot(p) end
   if moving and gesture or copy_session then freeze_groups(rows, gesture or copy_session)
   else
     gesture = nil
