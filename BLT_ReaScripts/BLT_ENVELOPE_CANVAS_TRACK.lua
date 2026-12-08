@@ -5453,7 +5453,7 @@ function UI.interact()
  if down and not down_last then
   pressed=hit and hit.enabled and UI.available(id) and id or nil
   if in_graph and A.v and A.bindings[A.layer] and not A.busy then
-   local alt=(gfx.mouse_cap&16)~=0;local ctrl=(gfx.mouse_cap&4)~=0;local shift=(gfx.mouse_cap&8)~=0
+   local alt=(gfx.mouse_cap&16)~=0;local ctrl=(gfx.mouse_cap&4)~=0
    if alt and A.tool~='line' then
     local point=UI.segment_at()
     if point then A.drag={mode='native_tension',point=Core.copy(point),env=A.layers[A.layer].env,tension=point.tension,mx=mouse_x,my=mouse_y};A.pointer_capture=true end
@@ -6128,19 +6128,82 @@ function UI.select_native(index,toggle,box)
  end,false)
 end
 
+function Track.point_field(c,point)
+ local p=c.properties;local env=c.env;local kind=p.kind or -1
+ local gain=kind==0 or kind==1
+ local percent=kind>=2 and kind<=5
+ local unit=gain and 'dB' or percent and '%' or kind==7 and 'st' or kind==8 and '×' or kind==9 and 'BPM' or nil
+ local value=R.ScaleFromEnvelopeMode(p.mode,point.value)
+ local display=gain and (value<=0 and '-inf' or string.format('%.12g',20*math.log(value,10)))
+  or string.format('%.12g',percent and value*100 or value)
+ local toggle,step=kind==6,nil
+ if kind==10 and R.Envelope_GetParentTrack and R.TrackFX_GetParameterStepSizes then
+  local track,fx,param=R.Envelope_GetParentTrack(env)
+  if track and fx and param and fx>=0 and param>=0 then
+   local ok,increment,_,_,is_toggle=R.TrackFX_GetParameterStepSizes(track,fx,param)
+   if ok then toggle=is_toggle;step=finite(increment) and increment>0 and increment or nil end
+  end
+ end
+ local function parse(text)
+  text=text:gsub('−','-'):gsub(',','.'):lower():match('^%s*(.-)%s*$')
+  if unit then
+   local suffix=unit:lower();if text:sub(-#suffix)==suffix then text=text:sub(1,-#suffix-1):match('^%s*(.-)%s*$') end
+  end
+  local n=tonumber(text)
+  if text=='-inf' or text=='-∞' then n=-math.huge
+  elseif text=='inf' or text=='+inf' or text=='∞' or text=='+∞' then n=math.huge end
+  if not n or n~=n then return end
+  if gain then n=10^(n/20) elseif percent then n=n/100 end
+  n=clamp(n,p.minimum,p.maximum)
+  if toggle then n=n-p.minimum<p.maximum-n and p.minimum or p.maximum
+  elseif step then
+   local steps=(n-p.minimum)/step
+   if finite(steps) then
+    local lo=p.minimum+floor(steps)*step;local hi=min(p.maximum,lo+step)
+    n=n-lo<hi-n and lo or hi
+   end
+  end
+ return R.ScaleToEnvelopeMode(p.mode,clamp(n,p.minimum,p.maximum))
+ end
+ return display,unit,parse
+end
+
 function UI.shape_menu(index)
  local c=A.layers[A.layer];if not c.env then return end
- if index and not c.points[index].selected then UI.select_native(index,false);c=A.layers[A.layer] end
+ local point=index and c.points[index]
+ if point and not point.selected then
+  if not UI.select_native(index,false) then return end
+  c=A.layers[A.layer];point=c.points[index]
+ end
  local names=Language.code=='JP' and {'線形','矩形','緩やかな開始／終了','速い開始','速い終了','Bezier','選択ポイントを削除'} or {'Linear','Square','Slow start/end','Fast start','Fast end','Bezier','Delete selected points'}
  local selected=A.v
+ local function current()
+  return Track.same(selected,A.v) and Track.same(selected,Track.target()) and A.layers[A.layer]==c
+ end
+ local field
+ if point and point.editable then
+  local value,unit,parse=Track.point_field(c,point)
+  local title=Language.code=='JP' and '値' or 'Value'
+  field={text=value,initial=value,label=unit and (title..' ('..unit..')') or title,apply=function(text)
+   if not current() or not R.ValidatePtr2(selected.project,c.env,'TrackEnvelope*') then return end
+   local raw=parse(text)
+   if not finite(raw) or abs(raw-point.value)<1e-10 then return end
+   local ok,time,old,shape,tension,is_selected=R.GetEnvelopePointEx(c.env,point.ai,point.index)
+   if not ok or abs(time-point.time)>1e-10 or abs(old-point.value)>1e-10 or shape~=point.shape or abs(tension-point.tension)>1e-10 then return end
+   UI.native_write(c.env,function()
+    Track.set(c.env,point,nil,raw,nil,nil,is_selected)
+    R.Envelope_SortPointsEx(c.env,point.ai)
+   end,false)
+  end}
+ end
  UI.open_menu(names,function(choice)
- if not Track.same(selected,A.v) or not Track.same(selected,Track.target()) or A.layers[A.layer]~=c then return end
+ if not current() then return end
  if choice==7 then UI.delete_selected();return end
  if choice<1 or choice>6 then return end
  UI.native_write(c.env,function()
   for _,p in ipairs(c.points) do if p.selected then Track.set(c.env,p,nil,nil,choice-1,p.tension,nil) end end
  end,false)
- end,7)
+ end,7,nil,field)
 end
 function Track.union_range(env,first,last)
  local items=Track.items(env);local changed=true
@@ -6807,7 +6870,7 @@ function UI.begin_transform(handle,box)
   if not p.editable then notice('重なったオートメーションは先にまとめてください。',true);return end
   region=region or UI.region(c,p.time,p.ai)
   if not UI.in_region(p,region) then notice('同じ範囲のポイントだけを選択してください。範囲をまたぐ場合は先にオートメーション化してください。',true);return end
-  local x,y=UI.point_position(p);originals[#originals+1]={x=x,y=y,ai=p.ai}
+  local x,y=UI.point_position(p);originals[#originals+1]={x=x,y=y,ai=p.ai,time=p.time,value=p.value}
  end end
  if not region then return end
  local source=Track.capture_pool(c.env,region.owner)
@@ -6818,7 +6881,13 @@ function UI.transform_tick(release)
  local d=A.drag;if not d or d.mode~='native_transform' then return end
  local now=R.time_precise();if not release and now<(d.next or 0) then return end
  local dx,dy=mouse_x-d.mx,mouse_y-d.my
- if dx==d.lastx and dy==d.lasty or not d.lastx and dx*dx+dy*dy<4/(scale*scale) then return end
+ if not d.lastx then
+  if dx*dx+dy*dy<4/(scale*scale) then return end
+  if d.handle=='' and (gfx.mouse_cap&8)~=0 then d.axis=abs(dx)>=abs(dy) and 'x' or 'y' end
+ end
+ if d.axis=='x' then dy=0 elseif d.axis=='y' then dx=0 end
+ if dx==d.lastx and dy==d.lasty then return end
+ d.lastx,d.lasty=dx,dy
  local g=UI.graph
  local boundleft=g.x+(d.region.first-A.v.pos)/A.v.len*g.w
  local boundright=g.x+(d.region.last-A.v.pos)/A.v.len*g.w
@@ -6838,16 +6907,16 @@ function UI.transform_tick(release)
   local o=d.originals[i]
   if p.ai~=o.ai then Track.finish();UI.cancel_preview();return end
   local x=left+(o.x-box.x)/(box.r-box.x)*(right-left);local y=top+(o.y-box.y)/(box.b-box.y)*(bottom-top)
-  local time=A.v.pos+clamp((x-g.x)/g.w,0,1)*A.v.len
-  time=clamp(time,d.region.first,d.region.last)
-  edits[#edits+1]={p=p,time=time,value=Track.raw(c.properties,clamp(1-2*(y-g.y)/g.h,-1,1))}
+  local time=d.axis=='y' and o.time or clamp(A.v.pos+clamp((x-g.x)/g.w,0,1)*A.v.len,d.region.first,d.region.last)
+  local value=d.axis=='x' and o.value or Track.raw(c.properties,clamp(1-2*(y-g.y)/g.h,-1,1))
+  edits[#edits+1]={p=p,time=time,value=value}
   if abs(time-p.time)>1e-10 then spans[#spans+1]={ai=p.ai,first=min(time,p.time),last=max(time,p.time)} end
  end
  for _,p in ipairs(c.points) do if not p.selected then
   for _,span in ipairs(spans) do if p.ai==span.ai and p.time>=span.first-1e-10 and p.time<=span.last+1e-10 then erase[#erase+1]=p;break end end
  end end
  table.sort(erase,function(a,b) if a.ai==b.ai then return a.index>b.index end;return a.ai>b.ai end)
- d.lastx,d.lasty=mouse_x-d.mx,mouse_y-d.my;d.next=now+1/30
+ d.next=now+1/30
  UI.native_write(c.env,function()
   Track.restore_pool(c.env,d.source)
   local needed={}
@@ -7187,9 +7256,9 @@ BLT.attachPresets({presetLoaded=function(name)shell:showPresetName(name)end,R=R,
 function UI.activation_press(down)
  return down and Host.hovered
 end
-function UI.open_menu(rows,choose,separator,selected)
+function UI.open_menu(rows,choose,separator,selected,field)
  UI.number_commit();Track.finish();UI.cancel_preview()
- UI.context={rows=rows,choose=choose,separator=separator,selected=selected,opening=true}
+ UI.context={rows=rows,choose=choose,separator=separator,selected=selected,field=field,opening=true}
  UI.refresh()
 end
 local function contextMenu()
@@ -7197,16 +7266,34 @@ local function contextMenu()
  if not context then return end
  if context.opening then I.OpenPopup(ctx,'##track_actions');context.opening=false end
  I.PushFont(ctx,Host.font,14)
- if I.BeginPopup(ctx,'##track_actions') then
-  local choice
+ local field=context.field
+ local escape=field and I.IsKeyPressed(ctx,I.Key_Escape,false)
+ local choice,submitted
+ local open=I.BeginPopup(ctx,'##track_actions')
+ if open then
+  if field then
+   I.SetNextItemWidth(ctx,136)
+   local enter,text=I.InputText(ctx,field.label..'##track_point_value',field.text,I.InputTextFlags_EnterReturnsTrue|I.InputTextFlags_AutoSelectAll)
+   field.text=text
+   submitted=enter or (field.text~=field.initial and I.IsItemDeactivated(ctx))
+   I.Separator(ctx)
+  end
   for i,text in ipairs(context.rows) do
    if i==context.separator then I.Separator(ctx) end
    if I.Selectable(ctx,text..'##track_action_'..i,i==context.selected) then choice=i end
   end
+  if escape or submitted then I.CloseCurrentPopup(ctx) end
   I.EndPopup(ctx)
-  if choice then UI.context=nil;UI.safe(function() context.choose(choice) end);UI.refresh() end
- else UI.context=nil end
+ end
  I.PopFont(ctx)
+ if not open or choice or submitted or escape then
+  UI.context=nil
+  if not escape then
+   if field and field.text~=field.initial then UI.safe(function() field.apply(field.text) end)
+   elseif choice then UI.safe(function() context.choose(choice) end) end
+  end
+  if open or field then UI.refresh() end
+ end
 end
 local themeSignature={}
 function UI.theme_sync()
@@ -7455,6 +7542,8 @@ function UI.static()
  label(A.tool=='line' and 'クリック：描画  ·  ホイール：横幅の開始 / Ctrl：縦幅の開始 / Shift：微調整  ·  Alt：位相反転' or A.tool=='select' and 'ドラッグ：範囲選択  ·  枠内：移動  ·  辺／角：変形  ·  Alt＋線：曲率' or 'ドラッグ：描画／点移動  ·  Ctrl：点をつかまず描画  ·  Alt＋線：曲率  ·  右ドラッグ：範囲選択',212,573,13,C.muted,1,866,23)
  if A.tool=='line' then
   label(Language.code=='JP' and '変化速度：到達までの時間（大きいほど遅い）  ·  曲率：0＝直線 / ＋＝先に変化 / −＝後で変化' or 'Time: duration to target (larger = slower) · Curve: 0 linear / + early / - late',212,594,12,C.muted,1,866,20)
+ else
+  label(Language.code=='JP' and 'Shift＋点ドラッグ：軸固定  ·  点を右クリック：値を入力' or 'Shift+drag point: lock axis · Right-click point: edit value',212,594,12,C.muted,1,866,20)
  end
  UI.layer_cards()
  UI.primary()
