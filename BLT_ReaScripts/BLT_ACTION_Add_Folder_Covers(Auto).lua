@@ -815,7 +815,8 @@ local TRACK_KEY = 'P_EXT:BLT_FOLDER_COVER_TRACK'
 local EPS = 1e-9
 local _, _, section, command = R.get_action_context()
 local has_action = section and command and section >= 0 and command > 0
-local project, applied_revision, last_rows, gesture, history_index, import_wait
+local project, applied_revision, last_rows, gesture, history_index, import_wait, copy_wait
+local undo_wait, last_redo
 local bindings = {}
 local display_names = {}
 local cover_states = {}
@@ -826,22 +827,29 @@ local arrange_pending = false
 local function request_arrange() arrange_pending = true end
 local next_audit, audit_item, audit_track, was_editing = 0, 1, 1, false
 
--- Native item drag action IDs. Only movement assignments are remapped;
--- Copy assignments stay native; the temporary vertical lock constrains their track.
+-- Native cover drags stay on the original track and copy the entire cover.
 local HORIZONTAL = {
   [1] = 71, [4] = 72, [13] = 73, [9] = 74,
   [14] = 75, [10] = 76, [15] = 77, [16] = 78,
   [32] = 71, [33] = 74, [34] = 73, [35] = 77,
   [22] = 71, [23] = 72,
-  [49] = 79, [50] = 80, [51] = 81, [52] = 82, [53] = 83, [54] = 84
+  [49] = 79, [50] = 80, [51] = 81, [52] = 82, [53] = 83, [54] = 84,
+  [2] = 17, [5] = 18, [24] = 17, [25] = 18, [36] = 37,
+  [39] = 41, [40] = 42, [43] = 44, [45] = 41, [46] = 42
 }
 local MOUSE_CONTEXTS = {'MM_CTX_ITEM', 'MM_CTX_ITEMLOWER'}
 local INPUT_STATE = 'BLT_FOLDER_COVER_INPUT'
-local input_guard, input_project, input_identity, mouse_x, mouse_y, mouse_revision
+local input_guard, input_project, input_identity, vertical_project, mouse_x, mouse_y, mouse_revision
 local mouse_window, mouse_check = nil, 0
 
 local function mouse_action_id(action)
   return type(action) == 'string' and tonumber(action:match('^(%d+)%s*m?%s*$')) or nil
+end
+
+local function left_button_held()
+  if not R.JS_Mouse_GetState then return end
+  local ok, buttons = pcall(R.JS_Mouse_GetState, 1)
+  if ok and type(buttons) == 'number' then return (math.floor(buttons) & 1) ~= 0 end
 end
 
 local VERTICAL_MODES = {
@@ -943,8 +951,24 @@ local function restore_input()
       end
     end
   end
-  input_guard, input_project, input_identity = nil, nil, nil
+  input_guard, input_project, input_identity, vertical_project = nil, nil, nil, nil
   if failed then error(why or 'Cannot restore mouse settings. Original settings remain saved for the next script start.', 0) end
+end
+
+local function update_drag_lock(p, flags)
+  -- Mouse modifiers can be prepared on hover, but the project lock belongs to the drag.
+  local moving = (flags & 4) ~= 0
+  if not vertical_project and (not input_guard or not moving) then return end
+  local held = left_button_held()
+  if vertical_project then
+    if held == false or (held == nil and not moving) then
+      restore_vertical(vertical_project)
+      vertical_project = nil
+    end
+  elseif held ~= false then
+    arm_vertical(p)
+    vertical_project = p
+  end
 end
 
 local constrain_input
@@ -973,8 +997,7 @@ local function is_blank(item)
 end
 
 constrain_input = function(p, flags, revision)
-  if input_project and input_project ~= p then restore_input() end
-  if (flags & 5) ~= 0 then return end
+  if (flags & 5) ~= 0 or vertical_project then return end
   if R.GetProjectGUID and revision ~= mouse_revision then
     local identity = R.GetProjectGUID(p)
     if identity ~= input_identity then
@@ -994,7 +1017,6 @@ constrain_input = function(p, flags, revision)
   if target then
     if input_guard then return end
     input_guard = true
-    arm_vertical(p)
     for _, context in ipairs(MOUSE_CONTEXTS) do
       for modifier = 0, 15 do
         local original = R.GetMouseModifier(context, modifier)
@@ -1275,10 +1297,58 @@ local function restore_positions(entries)
   end
 end
 
-local function delete_children(targets, message, present, moves)
-  if #targets == 0 and (not moves or #moves == 0) then return false end
-  local removed = 0
+local function envelope_point_at(env, time)
+  local index = R.GetEnvelopePointByTimeEx(env, -1, time + EPS)
+  if index < 0 then return end
+  local ok, at, value, shape, tension = R.GetEnvelopePointEx(env, -1, index)
+  if ok and math.abs(at - time) <= EPS then return index, value, shape, tension end
+end
+
+local function restore_copy_envelopes(backups)
+  for env, chunk in pairs(backups) do pcall(R.SetEnvelopeStateChunk, env, chunk, false) end
+end
+
+local function write_copy_envelopes(p, points, remove, backups)
+  if not points or #points == 0 then return false end
+  local batches = {}
+  for _, point in ipairs(points) do
+    local env = point.env
+    if R.ValidatePtr2(p, env, 'TrackEnvelope*') then
+      local index, value, shape, tension = envelope_point_at(env, point.time)
+      if remove and index and shape == point.shape and math.abs(value - point.value) <= EPS
+          and math.abs(tension - point.tension) <= EPS or not remove and not index then
+        local batch = batches[env] or {};batches[env] = batch
+        if remove then batch[index] = true else batch[#batch + 1] = point end
+      end
+    end
+  end
+  for env, batch in pairs(batches) do
+    if not backups[env] then
+      local ok, chunk = R.GetEnvelopeStateChunk(env, '', false)
+      assert(ok, 'Cannot back up copied track envelope.')
+      backups[env] = chunk
+    end
+    if remove then
+      local indices = {};for i in pairs(batch) do indices[#indices + 1] = i end
+      table.sort(indices, function(a, b) return a > b end)
+      for _, i in ipairs(indices) do assert(R.DeleteEnvelopePointEx(env, -1, i), 'Cannot undo copied envelope point.') end
+    else
+      for _, point in ipairs(batch) do
+        assert(R.InsertEnvelopePointEx(env, -1, point.time, point.value, point.shape, point.tension, false, true),
+          'Cannot copy track envelope point.')
+      end
+    end
+    R.Envelope_SortPointsEx(env, -1)
+  end
+  return next(batches) ~= nil
+end
+
+local function delete_children(targets, message, present, moves, project, points)
+  if #targets == 0 and (not moves or #moves == 0) and not points then return false end
+  local removed, envelope_changed = 0, false
+  local backups = points and {}
   local ok, err = xpcall(function()
+    if points then envelope_changed = write_copy_envelopes(project, points, true, backups) end
     if moves then
       for _, entry in ipairs(moves) do
         assert(R.SetMediaItemInfo_Value(entry.item, 'D_POSITION', entry.target), 'Cannot restore native folder copy source.')
@@ -1293,6 +1363,7 @@ local function delete_children(targets, message, present, moves)
     end
   end, debug.traceback)
   if not ok then
+    if backups then restore_copy_envelopes(backups) end
     if moves then restore_positions(moves) end
     for i = 1, removed do
       local child = targets[i]
@@ -1303,17 +1374,17 @@ local function delete_children(targets, message, present, moves)
     end
     error(err, 0)
   end
-  request_arrange()
-  return true
+  if removed > 0 or moves and #moves > 0 or envelope_changed then request_arrange();return true end
+  return false
 end
 
-local function sync_removed_covers(p, rows, suppress_delete, cancel_copy, history, cancelled_covers)
+local function sync_removed_covers(p, rows, suppress_delete, cancel_copy, history, cancelled_covers, recover_only)
   local saved, present, changed = deleted_sets[p], rows.all_items, false
 
   -- Native Undo may restore only the deleted parent item. Restore any original
   -- children missing from that undo snapshot, without creating an extra entry.
   local restoring
-  if saved then
+  if saved and not recover_only then
     for guid, children in pairs(saved) do
       if present[guid] and (not children.copy_anchor or present[children.copy_anchor]) then
         restoring = true;break
@@ -1321,7 +1392,7 @@ local function sync_removed_covers(p, rows, suppress_delete, cancel_copy, histor
     end
   end
   if restoring then
-    local restored, completed, native = {}, {}, {}
+    local restored, completed, native, envelopes = {}, {}, {}, {}
     local ok, err = xpcall(function()
       for guid, children in pairs(saved) do
         local parent = present[guid]
@@ -1352,11 +1423,13 @@ local function sync_removed_covers(p, rows, suppress_delete, cancel_copy, histor
               end
             end
           end
+          if children.copy_envelopes and write_copy_envelopes(p, children.copy_envelopes, false, envelopes) then changed = true end
           if complete then completed[#completed + 1] = guid end
         end
       end
     end, debug.traceback)
     if not ok then
+      restore_copy_envelopes(envelopes)
       restore_positions(native)
       for i = #restored, 1, -1 do pcall(R.DeleteTrackMediaItem, restored[i].track, restored[i].item) end
       error(err, 0)
@@ -1366,7 +1439,8 @@ local function sync_removed_covers(p, rows, suppress_delete, cancel_copy, histor
       local record = children.deleted_copy
       if children.copy_members then
         record = {children = children.copy_members, anchor = children.copy_anchor,
-          native_sources = children.copy_native, source_s = children.copy_source_s}
+          native_sources = children.copy_native, source_s = children.copy_source_s, envelopes = children.copy_envelopes,
+          undo_before = children.copy_undo_before, source_track = children.copy_source_track}
       end
       if record then
         local records = copied_sets[p] or {};copied_sets[p] = records
@@ -1377,7 +1451,7 @@ local function sync_removed_covers(p, rows, suppress_delete, cancel_copy, histor
     if not next(saved) then deleted_sets[p], saved = nil, nil end
     if changed then request_arrange();return true end
   end
-  if saved and ((not rows.dirty and rows.added_items) or history ~= history_index) then
+  if saved and not recover_only and ((not rows.dirty and rows.added_items) or history ~= history_index) then
     local live, targets, seen, additions = {}, {}, {}, {}
     for _, state in pairs(cover_states) do
       local record = copied_sets[p] and copied_sets[p][state.guid]
@@ -1423,7 +1497,8 @@ local function sync_removed_covers(p, rows, suppress_delete, cancel_copy, histor
   local copies, missing_copies = copied_sets[p], nil
   if copies then
     for guid, record in pairs(copies) do
-      if not present[guid] or record.anchor and not present[record.anchor] then
+      if (not recover_only or record.undo_before and history <= record.undo_before)
+          and (not present[guid] or record.anchor and not present[record.anchor]) then
         missing_copies = missing_copies or {};missing_copies[#missing_copies + 1] = guid
       end
     end
@@ -1439,6 +1514,7 @@ local function sync_removed_covers(p, rows, suppress_delete, cancel_copy, histor
       end
     end
     local targets, batches, seen, native, returning = {}, {}, {}, {}, {}
+    local envelope_points
     for _, guid in ipairs(missing_copies) do
       local record = copies[guid]
       local cancelled = cancel_copy or record.pending and (not history or not record.history or history <= record.history)
@@ -1447,9 +1523,21 @@ local function sync_removed_covers(p, rows, suppress_delete, cancel_copy, histor
         cancelled_covers[guid] = true
         if record.anchor then cancelled_covers[record.anchor] = true end
         local children = {copy_anchor = record.anchor, copy_members = record.children,
-          copy_native = record.native_sources, copy_source_s = record.source_s}
+          copy_native = record.native_sources, copy_source_s = record.source_s, copy_envelopes = record.envelopes,
+          copy_undo_before = record.undo_before, copy_source_track = record.source_track}
+        if record.envelopes then
+          envelope_points = envelope_points or {}
+          for _, point in ipairs(record.envelopes) do envelope_points[#envelope_points + 1] = point end
+        end
         local state = cover_states[record.item]
         local delta = state and state.s - record.source_s or 0
+        if recover_only and history == record.undo_before and record.anchor and not present[record.anchor] then
+          local item = present[guid]
+          local entry = item and rows.audit_by_item[item]
+          if entry and entry.managed and entry.track == record.source_track and math.abs(entry.s - record.source_s) > EPS then
+            native[#native + 1] = {item = item, position = entry.s, target = record.source_s}
+          end
+        end
         for source_guid, source in pairs(record.native_sources or {}) do
           local item = present[source_guid]
           if item and not live_native[source_guid] and R.GetMediaItemTrack(item) == source.track then
@@ -1480,7 +1568,7 @@ local function sync_removed_covers(p, rows, suppress_delete, cancel_copy, histor
         end
       end
     end
-    local changed = delete_children(targets, 'Cannot remove cancelled folder copy.', present, native)
+    local changed = delete_children(targets, 'Cannot remove cancelled folder copy.', present, native, p, envelope_points)
     saved = deleted_sets[p] or {};deleted_sets[p] = saved
     for guid, children in pairs(batches) do saved[guid] = children;copies[guid] = nil end
     if not next(copies) then copied_sets[p] = nil end
@@ -1574,15 +1662,19 @@ local function begin_gesture()
   return session
 end
 
+local function envelopes_follow_items()
+  local follow = R.GetToggleCommandStateEx and R.GetToggleCommandStateEx(0, 40070)
+    or R.GetToggleCommandState and R.GetToggleCommandState(40070) or 0
+  return follow == 1
+end
+
 local function move_children_with_envelopes(p, session, journal)
   local backup = session.move_backup
   if backup then
     for _, entry in ipairs(journal) do if not backup.items[entry.item] then backup.items[entry.item] = entry end end
   end
-  local follow = R.GetToggleCommandStateEx and R.GetToggleCommandStateEx(0, 40070)
-    or R.GetToggleCommandState and R.GetToggleCommandState(40070) or 0
   local tracks, groups
-  if follow == 1 then
+  if envelopes_follow_items() then
     tracks = {}
     for _, entry in ipairs(journal) do
       local count = entry.copy and 0 or tracks[entry.track]
@@ -1760,10 +1852,11 @@ end
 -- Also recognize item-only native Undo/Redo or a position edit outside a mouse
 -- gesture. Propagate only if children are unchanged or already moved by exactly
 -- the same amount, so a child edit is never mistaken for a cover command.
-local function move_changed_covers(p)
+local function move_changed_covers(p, copy_session)
   local session = {drivers = {}}
   for _, state in pairs(cover_states) do
-    local valid = not state.locked and R.ValidatePtr2(p, state.item, 'MediaItem*')
+    local registered = copy_session and copy_session.original[state.item]
+    local valid = (not registered or registered == state) and not state.locked and R.ValidatePtr2(p, state.item, 'MediaItem*')
       and R.GetMediaItemTrack(state.item) == state.track
     local delta = valid and R.GetMediaItemInfo_Value(state.item, 'D_POSITION') - state.s or 0
     if valid and math.abs(delta) > EPS then
@@ -2019,6 +2112,89 @@ local function copy_signature(chunk)
   end)
 end
 
+local function collect_cover_envelopes(rows, plans, owned)
+  local sources, lanes, seen, claimed = {}, {}, {}, {}
+  for _, plan in ipairs(plans) do
+    if not plan.owner then
+      for _, child in ipairs(plan.source.children) do
+        local ranges = sources[child.track] or {};sources[child.track] = ranges
+        ranges[#ranges + 1] = child
+      end
+    end
+  end
+  for track, ranges in pairs(sources) do sources[track] = groups_from(ranges) end
+  local function source_overlaps(track, time)
+    local ranges = sources[track]
+    local low, high = 1, #ranges
+    while low <= high do
+      local middle = (low + high) // 2
+      local range = ranges[middle]
+      if time < range.s - EPS then high = middle - 1
+      elseif time > range.e + EPS then low = middle + 1
+      else return true end
+    end
+    return false
+  end
+  local points = {}
+  for _, plan in ipairs(plans) do
+    local free = not plan.owner and math.abs(plan.delta) >= plan.source.e - plan.source.s - EPS
+    if free then
+      local left, right = plan.source.s + plan.delta, plan.source.e + plan.delta
+      local copied = {};for _, child in ipairs(plan.children) do copied[child.guid] = true end
+      for _, range in ipairs(rows.by_track[plan.source.track].ranges) do
+        if not copied[range.guid] and range.s < right - EPS and range.e > left + EPS then free = false;break end
+      end
+    end
+    if free then
+      for i, child in ipairs(plan.children) do
+        if owned[child.item] and not claimed[child.item] then
+          claimed[child.item] = true
+          local source, track = plan.source.children[i], child.track
+          if not lanes[track] then
+            local list = {};lanes[track] = list
+            for i = 0, R.CountTrackEnvelopes(track) - 1 do
+              local env = R.GetTrackEnvelope(track, i)
+              local count = R.CountEnvelopePointsEx(env, -1)
+              if count > 0 then
+                list[#list + 1] = {env = env, count = count, edges = R.CountAutomationItems(env) == 0}
+              end
+            end
+          end
+          for _, lane in ipairs(lanes[track]) do
+            local env = lane.env
+            local times = seen[env] or {};seen[env] = times
+            local function stage(time, value, shape, tension)
+              local target = time + plan.delta
+              local key = string.format('%.9f', target)
+              if target >= 0 and not times[key] and not source_overlaps(track, target)
+                  and not envelope_point_at(env, target) then
+                local point = {env = env, time = target, value = value, shape = shape, tension = tension}
+                times[key] = true;points[#points + 1] = point
+                plan.envelopes = plan.envelopes or {};plan.envelopes[#plan.envelopes + 1] = point
+              end
+            end
+            local have_points = false
+            local index = R.GetEnvelopePointByTimeEx(env, -1, source.s - EPS) + 1
+            for i = math.max(0, index), lane.count - 1 do
+              local ok, time, value, shape, tension = R.GetEnvelopePointEx(env, -1, i)
+              if not ok or time > source.e + EPS then break end
+              if time >= source.s - EPS then have_points = true;stage(time, value, shape, tension) end
+            end
+            if lane.edges then
+              local _, first = R.Envelope_Evaluate(env, source.s, 0, 0)
+              local _, last = R.Envelope_Evaluate(env, source.e, 0, 0)
+              if finite(first) and finite(last) and (have_points or math.abs(first - last) > EPS) then
+                stage(source.s, first, 0, 0);stage(source.e, last, 0, 0)
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  return points
+end
+
 local function copy_covers(p, rows, session, history, pending)
   local sources, plans = {}, {}
   for _, row in ipairs(last_rows) do
@@ -2046,6 +2222,23 @@ local function copy_covers(p, rows, session, history, pending)
     end
   end
   if #plans == 0 then return end
+  -- A native copy can still be editing envelope points while the mouse is down.
+  -- Leave the project untouched until the host has committed or cancelled it.
+  local follow = envelopes_follow_items()
+  if pending and follow then
+    local checked = {}
+    local function has_envelopes(track)
+      if checked[track] then return false end
+      checked[track] = true
+      return R.CountTrackEnvelopes(track) > 0
+    end
+    for _, plan in ipairs(plans) do
+      if has_envelopes(plan.source.track) then return nil, true end
+      for _, child in ipairs(plan.source.children) do
+        if has_envelopes(child.track) then return nil, true end
+      end
+    end
+  end
   table.sort(plans, function(a, b) return #a.source.children > #b.source.children end)
   local chunks, signatures, pool, used, created, owned, links = {}, {}, {}, {}, {}, {}, {}
   local function chunk(item)
@@ -2130,6 +2323,7 @@ local function copy_covers(p, rows, session, history, pending)
       assert(R.GetSetMediaItemInfo_String(item, SOURCE_KEY, guid, true), 'Cannot link copied folder children.')
     end
   end
+  local envelope_backups = {}
   R.PreventUIRefresh(1)
   local ok, err = xpcall(function()
     local natives = {}
@@ -2160,14 +2354,19 @@ local function copy_covers(p, rows, session, history, pending)
       local base_map = {};for i, child in ipairs(plan.source.children) do base_map[child.guid] = plan.originals[i] end
       link(plan.base, plan.originals, base_map)
     end
+    if follow and R.GetEnvelopePointByTimeEx then
+      write_copy_envelopes(p, collect_cover_envelopes(rows, plans, owned), false, envelope_backups)
+    end
   end, debug.traceback)
   if not ok then
+    restore_copy_envelopes(envelope_backups)
     for i = #links, 1, -1 do pcall(R.GetSetMediaItemInfo_String, links[i].item, SOURCE_KEY, links[i].previous, true) end
     for i = #created, 1, -1 do pcall(R.DeleteTrackMediaItem, created[i].track, created[i].item) end
   end
   R.PreventUIRefresh(-1)
   if not ok then request_arrange();error(err, 0) end
   session = session or begin_gesture()
+  session.copying = true
   local function register(item, source, members, copied)
     local track = session.by_track[source.track] or {};session.by_track[source.track] = track
     for i = #track, 1, -1 do if track[i].item == item then table.remove(track, i) end end
@@ -2191,7 +2390,9 @@ local function copy_covers(p, rows, session, history, pending)
       if last_rows.all_items[child.guid] then native[child.guid] = plan.source.children[i] end
     end
     if not plan.owner then records[state.guid] = {item = state.item, children = entries, anchor = plan.anchor,
-      native_sources = next(native) and native or nil, source_s = plan.source.s, history = history, pending = pending} end
+      native_sources = next(native) and native or nil, source_s = plan.source.s, source_track = plan.source.track,
+      history = history, pending = pending,
+      undo_before = history and (pending and history or history - 1), envelopes = plan.envelopes} end
   end
   for _, plan in ipairs(plans) do
     if plan.owner then
@@ -2488,7 +2689,8 @@ local function cleanup()
   initialScan:reset();pcall(initializing, nil)
   bindings = {}
   display_names = {}
-  cover_states, last_rows, gesture, import_wait = {}, nil, nil, nil
+  cover_states, last_rows, gesture, import_wait, copy_wait = {}, nil, nil, nil, nil
+  undo_wait, last_redo = nil, nil
   deleted_sets, copied_sets = {}, {}
   pcall(restore_input)
   if R.set_action_options then pcall(R.set_action_options, 9) end
@@ -2543,18 +2745,14 @@ local function import_host_busy()
     local ok, style = pcall(R.JS_Window_GetLong, main, 'STYLE')
     if ok and type(style) == 'number' and (math.floor(style) & 0x08000000) ~= 0 then return true end
   end
-  if R.JS_Mouse_GetState then
-    local ok, buttons = pcall(R.JS_Mouse_GetState, 1)
-    if ok and type(buttons) == 'number' and (math.floor(buttons) & 1) ~= 0 then return true end
-  end
-  return false
+  return left_button_held()
 end
 
 local function wait_for_import(p, count, revision, history, editing)
   if not import_wait then
     if not last_rows or editing or count <= last_rows.item_count then return false, false end
     if history ~= nil and history_index ~= nil and history ~= history_index and not import_host_busy() then return false, false end
-    if input_guard then restore_input() end
+    if input_guard and not left_button_held() then restore_input() end
     import_wait = {count = count, revision = revision, history = history, tracks = R.CountTracks(p), deadline = R.time_precise() + .25}
     return true, false
   end
@@ -2565,7 +2763,10 @@ local function wait_for_import(p, count, revision, history, editing)
     waiting.count, waiting.revision, waiting.tracks = count, revision, tracks
     waiting.deadline = now + .25
   end
-  if not editing and import_host_busy() then waiting.deadline = now + .25;return true, false end
+  if not editing then
+    if input_guard and not left_button_held() then restore_input() end
+    if import_host_busy() then waiting.deadline = now + .25;return true, false end
+  end
   local committed = history ~= nil and waiting.history ~= nil and history ~= waiting.history
   if not editing and not committed and now < waiting.deadline then return true, false end
   import_wait = nil
@@ -2589,20 +2790,42 @@ local function prune_closed_projects(active, switched)
   for p in pairs(copied_sets) do if not open[p] then copied_sets[p] = nil end end
 end
 
+local function wait_for_copy_undo(start, editing, revision, count, history)
+  local waiting = undo_wait
+  if not waiting and not start then return false end
+  if editing or waiting and history and waiting.history and history > waiting.history then
+    undo_wait = nil
+    return false
+  end
+  local now = R.time_precise()
+  if not waiting or waiting.revision ~= revision or waiting.count ~= count or waiting.history ~= history then
+    undo_wait = {revision = revision, count = count, history = history, deadline = now + .15}
+    return true
+  end
+  if now < waiting.deadline then return true end
+  undo_wait = nil
+  return false
+end
+
 local function update()
   local p = R.EnumProjects(-1, '')
+  if input_project and input_project ~= p then restore_input() end
   local changed_project = p ~= project
   prune_closed_projects(p, changed_project)
   if not p then return end
   local revision = R.GetProjectStateChangeCount(p)
   if changed_project then
     initialScan:reset();initializing(nil)
-    project, applied_revision, history_index, import_wait = p, nil, nil, nil
+    project, applied_revision, history_index, import_wait, copy_wait = p, nil, nil, nil, nil
+    undo_wait, last_redo = nil, nil
     bindings, display_names, cover_states, last_rows, gesture = {}, {}, {}, nil, nil
     audit_item, audit_track, was_editing = 1, 1, false
   end
   local flags = 0
   if R.GetItemEditingTime2 then local _, _, f = R.GetItemEditingTime2();flags = f or 0 end
+  update_drag_lock(p, flags)
+  -- Keep the copy's cover and child groups separate until the actual mouse release.
+  if (flags & 5) == 0 and gesture and gesture.copying and left_button_held() then flags = flags | 4 end
   if (R.GetPlayStateEx(p) & 4) ~= 0 then constrain_input(p, flags, revision);return end
   local moving, editing = (flags & 4) ~= 0, (flags & 5) ~= 0
   local item_count = R.CountMediaItems(p)
@@ -2616,10 +2839,10 @@ local function update()
       initializing(nil)
     end
   end
-  local released = was_editing and not editing;was_editing = editing
+  local released = was_editing and not editing
   local counts_changed = not last_rows or item_count ~= last_rows.item_count
   local audit = not changed_project and applied_revision == revision and not editing and not gesture
-    and not released and not counts_changed and not import_wait
+    and not released and not counts_changed and not import_wait and not undo_wait and not copy_wait
   if audit then
     constrain_input(p, flags, revision)
     if not audit_changed(p, R.time_precise()) then return end
@@ -2630,16 +2853,46 @@ local function update()
   local current_history = R.Undo_GetCurEntry and R.Undo_GetCurEntry(p)
   local backward = current_history and history_index and current_history < history_index
   local forward = current_history and history_index and current_history > history_index
+  if backward then moving, editing, released = false, false, was_editing end
   local redo = not editing and not backward and not forward and R.Undo_CanRedo2(p)
   local undoing = not editing and (backward or redo and redo ~= '')
   local suppress_delete = backward or (not R.Undo_GetCurEntry and undoing)
+  local copy_undo = undoing and (backward or redo ~= last_redo)
+    and (copied_sets[p] or copy_wait or gesture and gesture.copying)
+  if copy_wait then
+    if not backward and (editing or left_button_held()) then return end
+    copy_wait = nil
+  end
+  was_editing = editing
+  if not backward then last_redo = redo or nil
+  elseif copy_undo and not undo_wait then last_redo = R.Undo_CanRedo2(p) or nil end
+  local rows, cancelled_covers
+  -- Remove known copy remnants before waiting to rebuild the cover layout.
+  -- These items may already be visible in the restored native Undo snapshot.
+  if backward and copied_sets[p]
+      and (not undo_wait or undo_wait.revision ~= revision or undo_wait.count ~= item_count) then
+    for _, record in pairs(copied_sets[p]) do
+      if record.undo_before and current_history <= record.undo_before then
+        rows = snapshot(p)
+        local changed
+        changed, cancelled_covers = sync_removed_covers(p, rows, true, true, current_history, nil, true)
+        if changed then
+          revision, item_count = R.GetProjectStateChangeCount(p), R.CountMediaItems(p)
+          rows = nil
+        end
+        break
+      end
+    end
+  end
+  if wait_for_copy_undo(copy_undo, editing, revision, item_count, current_history) then return end
   if undoing then gesture = nil end
   local waiting, imported = wait_for_import(p, item_count, revision, current_history, editing)
   if waiting then return end
   if not audit then constrain_input(p, flags, revision) end
   if not editing then restore_known_tracks(p) end
   if moving and not gesture and not undoing and next(cover_states) then gesture = begin_gesture() end
-  local rows, copy_session, restoring_copy, cancelled_covers = initial_rows
+  rows = rows or initial_rows
+  local copy_session, restoring_copy
   local replaced = gesture and gesture.missing
   if copied_sets[p] and (counts_changed or released or undoing or suppress_delete or replaced) then
     rows = rows or snapshot(p)
@@ -2663,7 +2916,8 @@ local function update()
       if sync_removed_covers(p, rows, true, false, current_history) then rows = snapshot(p) end
       bindings = {}
     else
-      copy_session = copy_covers(p, rows, gesture, current_history, moving)
+      copy_session, copy_wait = copy_covers(p, rows, gesture, current_history, moving)
+      if copy_wait then return end
       if copy_session then copy_session.missing = nil;rows = snapshot(p);if moving then gesture = copy_session end end
     end
   end
@@ -2672,7 +2926,7 @@ local function update()
     if (move_gesture_children(p, gesture) or returned) and rows then rows = snapshot(p) end
   elseif not restoring_copy and not editing and not imported and not changed_project
       and (revision ~= applied_revision or audit or counts_changed) then
-    if move_changed_covers(p) and rows then rows = snapshot(p) end
+    if move_changed_covers(p, copy_session) and rows then rows = snapshot(p) end
   end
   if editing and last_rows and not rows and not undoing and not counts_changed then
     rows = refresh_rows(p, last_rows)
